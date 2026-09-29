@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <AssemblyName>TaskbarExtension</AssemblyName>
+    <RootNamespace>TaskbarExtension</RootNamespace>
+    <StartupObject>TaskbarExtension.Program</StartupObject>
+    <Product>Taskbar Extension</Product>
+    <Version>1.2.0</Version>
+  </PropertyGroup>
+
+  <!-- Native Explorer context-menu handler (ShellExt/), built with MSVC and shipped next to the exe. -->
+  <PropertyGroup>
+    <ShellExtDll>$(MSBuildProjectDirectory)\ShellExt\bin\TaskbarExtensionShell.dll</ShellExtDll>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Remove="ShellExt\**" />
+    <Resource Include="Assets\**" />
+    <None Remove="Assets\**" />
+    <None Update="Package\**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <None Include="$(ShellExtDll)" Link="TaskbarExtensionShell.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Visible="false" />
+  </ItemGroup>
+
+  <!-- Setup payload: the installer (this exe, see Setup.cs) unpacks these next to itself in the install folder. -->
+  <ItemGroup>
+    <EmbeddedResource Include="$(ShellExtDll)" LogicalName="Payload/TaskbarExtensionShell.dll" Visible="false" />
+    <EmbeddedResource Include="Package\**" LogicalName="Payload/Package/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <Target Name="BuildShellExtension" BeforeTargets="BeforeBuild"
+          Inputs="ShellExt\ShellExt.cpp;ShellExt\ShellExt.def;ShellExt\ShellExt.rc;app.ico" Outputs="$(ShellExtDll)">
+    <Exec Command="&quot;$(MSBuildProjectDirectory)\ShellExt\build.cmd&quot;" />
+  </Target>
+
+</Project>

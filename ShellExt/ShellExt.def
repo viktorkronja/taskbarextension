@@ -1,0 +1,4 @@
+LIBRARY TaskbarExtensionShell
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
