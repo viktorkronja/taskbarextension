@@ -345,10 +345,17 @@ internal sealed class Theme
         TipText = Brush(light ? 0xFF1B1B1Bu : 0xFFFFFFFFu);
         TextPrimary = Brush(light ? 0xFF1B1B1Bu : 0xFFFFFFFFu);
         TextSecondary = Brush(light ? 0xFF5F5F5Fu : 0xFFC5C5C5u);
+        Divider = Brush(light ? 0x1A000000u : 0x24FFFFFFu);
+        // WeatherDesk's high/low arrow colours (low doubles as rain), deepened on light backgrounds.
+        Warm = Brush(light ? 0xFFD2400Cu : 0xFFFF6A3Du);
+        Cool = Brush(light ? 0xFF0A7FC2u : 0xFF33CCFFu);
     }
 
     public Brush TextPrimary { get; }
     public Brush TextSecondary { get; }
+    public Brush Divider { get; }
+    public Brush Warm { get; }
+    public Brush Cool { get; }
 
     public bool Light { get; }
     public Brush HoverFill { get; }

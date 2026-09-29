@@ -18,7 +18,7 @@ namespace TaskbarExtension;
 internal abstract class Widget : TaskbarItem
 {
     /// <summary>The skin's font (bundled in Assets/Fonts). It has no arrows, which fall back to Segoe UI.</summary>
-    protected static readonly FontFamily SkinFont = new(new Uri("pack://application:,,,/"), "./Assets/Fonts/#ITC Avant Garde Gothic Pro, Segoe UI");
+    public static readonly FontFamily SkinFont = new(new Uri("pack://application:,,,/"), "./Assets/Fonts/#ITC Avant Garde Gothic Pro, Segoe UI");
 
     // Rainmeter's StringEffect=SHADOW with FontEffectColor=0,0,0,50: a hard 1px shadow down and to the right.
     private static readonly Effect SkinShadow = CreateShadow();
@@ -38,6 +38,9 @@ internal abstract class Widget : TaskbarItem
     public abstract void Activate();
 
     public abstract void BuildMenu(NativeMenu menu);
+
+    /// <summary>A rich hover card shown instead of the tooltip, or null to use the tooltip.</summary>
+    public virtual FrameworkElement? CreateFlyout(Theme theme) => null;
 
     public virtual void Stop()
     {
@@ -152,6 +155,11 @@ internal sealed class WeatherWidget : Widget
             return _failed ? text + " (couldn't refresh)" : text;
         }
     }
+
+    public override FrameworkElement? CreateFlyout(Theme theme) =>
+        _settings.WeatherLocation is { } location && _report is { } report
+            ? WeatherCard.Create(report, location, _settings.UseFahrenheit, _failed, theme)
+            : null;
 
     private string Unit => _settings.UseFahrenheit ? "°F" : "°C";
 

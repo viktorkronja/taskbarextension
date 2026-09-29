@@ -29,6 +29,7 @@ internal sealed class ExtensionWindow : Window
     private readonly AppSettings _settings = AppSettings.Load();
     private readonly TaskbarTracker _tracker = new();
     private readonly HoverTip _tip = new();
+    private readonly HoverFlyout _flyout = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly uint _taskbarCreatedMessage = Native.RegisterWindowMessage("TaskbarCreated");
 
@@ -84,6 +85,11 @@ internal sealed class ExtensionWindow : Window
         Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE, (IntPtr)(exStyle | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW));
         HwndSource.FromHwnd(_hwnd)!.AddHook(WndProc);
 
+        _flyout.Clicked += widget =>
+        {
+            Native.AllowSetForegroundWindow(-1);
+            widget.Activate();
+        };
         ApplyTheme();
         foreach (var item in PinStore.Load())
             AddButton(item, _buttons.Count, animate: false);
@@ -189,7 +195,7 @@ internal sealed class ExtensionWindow : Window
             EndPress();
         if (_hover == button)
             SetHover(null);
-        _tip.Cancel();
+        CancelHoverTips();
         _buttons.Remove(button);
         button.AnimateOut(() => _canvas.Children.Remove(button));
         LayoutButtons(animate: true);
@@ -203,7 +209,7 @@ internal sealed class ExtensionWindow : Window
     {
         _timer.Stop();
         _tracker.Dispose();
-        _tip.Cancel();
+        CancelHoverTips();
         foreach (var widget in _widgets)
             widget.Stop();
         _locationDialog?.Close();
@@ -236,7 +242,11 @@ internal sealed class ExtensionWindow : Window
             widget.FillInset = FillInsetDip;
             widget.Height = _height;
             widget.SetScale(_scale);
-            widget.TooltipChanged += w => _tip.Refresh(w, w.TooltipText);
+            widget.TooltipChanged += w =>
+            {
+                _tip.Refresh(w, w.TooltipText);
+                _flyout.Refresh(w, () => w.CreateFlyout(_theme));
+            };
             widget.HideRequested += w => SetWidgetEnabled(w.Key, false);
             widget.SizeChanged += (_, _) => LayoutWidgets();
             _widgets.Insert(Math.Min(order, _widgets.Count), widget);
@@ -336,7 +346,7 @@ internal sealed class ExtensionWindow : Window
             if (_shown)
             {
                 _shown = false;
-                _tip.Cancel();
+                CancelHoverTips();
                 Hide();
             }
             return;
@@ -480,7 +490,9 @@ internal sealed class ExtensionWindow : Window
         _hover = item;
         if (item != null)
             item.Hover = true;
-        _tip.Hover(item, item?.TooltipText);
+        var flyout = (item as Widget)?.CreateFlyout(_theme);
+        _flyout.Hover(item as Widget, flyout);
+        _tip.Hover(flyout == null ? item : null, item?.TooltipText);
     }
 
     private void OnMouseDown(object sender, MouseButtonEventArgs e)
@@ -495,7 +507,7 @@ internal sealed class ExtensionWindow : Window
         _pressedButton = e.ChangedButton;
         _downPos = p;
         SetHover(item);
-        _tip.Cancel();
+        CancelHoverTips();
         item.Pressed = true;
         _canvas.CaptureMouse();
     }
@@ -565,7 +577,7 @@ internal sealed class ExtensionWindow : Window
     {
         var button = (PinButton)_pressed!;
         _dragging = true;
-        _tip.Cancel();
+        CancelHoverTips();
         button.Pressed = false;
         button.Hover = true;
         double left = LeftOf(button);
@@ -631,7 +643,7 @@ internal sealed class ExtensionWindow : Window
     private void ShowMenu(TaskbarItem? item)
     {
         SetHover(item);
-        _tip.Cancel();
+        CancelHoverTips();
         Native.GetCursorPos(out var pt);
 
         if (item is PinButton pin && Native.IsKeyDown(Native.VK_SHIFT))
@@ -767,11 +779,18 @@ internal sealed class ExtensionWindow : Window
     {
         _theme = Theme.Load();
         _tip.Apply(_theme);
+        _flyout.Apply(_theme);
         NativeMenu.ApplyTheme(_hwnd, _theme.Light);
         foreach (var button in _buttons)
             button.SetTheme(_theme);
         foreach (var widget in _widgets)
             widget.SetTheme(_theme);
+    }
+
+    private void CancelHoverTips()
+    {
+        _tip.Cancel();
+        _flyout.Dismiss();
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)

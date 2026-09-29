@@ -29,6 +29,32 @@ internal struct SIZE
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct MONITORINFO
+{
+    public int cbSize;
+    public RECT rcMonitor;
+    public RECT rcWork;
+    public uint dwFlags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct ACCENT_POLICY
+{
+    public int AccentState;
+    public int AccentFlags;
+    public uint GradientColor; // AABBGGRR
+    public int AnimationId;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct WINDOWCOMPOSITIONATTRIBDATA
+{
+    public int Attribute;
+    public IntPtr Data;
+    public int SizeOfData;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct BITMAP
 {
     public int bmType;
@@ -185,6 +211,12 @@ internal static class Native
     public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
@@ -222,6 +254,44 @@ internal static class Native
 
     [DllImport("shell32.dll")]
     public static extern int SHQueryUserNotificationState(out int state);
+
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWCP_ROUND = 2;
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    public static int SetDwmAttribute(IntPtr hwnd, int attribute, int value) => DwmSetWindowAttribute(hwnd, attribute, ref value, sizeof(int));
+
+    // Undocumented, but what the shell and taskbar tools use for acrylic that stays on when the window isn't
+    // active (DWM's documented system backdrop turns flat grey then, and our flyouts are never activated).
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data);
+
+    /// <summary>Blurs whatever is behind the window, tinted with <paramref name="tint"/> (ARGB).</summary>
+    public static bool EnableAcrylic(IntPtr hwnd, uint tint)
+    {
+        const int WCA_ACCENT_POLICY = 19, ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
+        var abgr = (tint & 0xFF00FF00) | ((tint & 0xFF) << 16) | ((tint >> 16) & 0xFF);
+        var accent = new ACCENT_POLICY { AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND, GradientColor = abgr };
+        var size = Marshal.SizeOf<ACCENT_POLICY>();
+        var ptr = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(accent, ptr, false);
+            var data = new WINDOWCOMPOSITIONATTRIBDATA { Attribute = WCA_ACCENT_POLICY, Data = ptr, SizeOfData = size };
+            return SetWindowCompositionAttribute(hwnd, ref data);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
 
     // Undocumented uxtheme exports used to get dark native popup menus.
     [DllImport("uxtheme.dll", EntryPoint = "#133")]

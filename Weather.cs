@@ -12,14 +12,31 @@ internal sealed record WeatherReport(
     double FeelsLike,
     int Humidity,
     double Wind,
+    int WindDirection,
     string WindUnit,
     int Code,
     bool IsDay,
-    double High,
-    double Low,
+    int PrecipitationChance,
+    DateTime Sunrise,
+    DateTime Sunset,
+    IReadOnlyList<HourlyForecast> Hourly,
+    IReadOnlyList<DailyForecast> Daily,
     DateTime Fetched)
 {
     public (string Text, int Icon) Condition => WeatherService.Describe(Code, IsDay);
+    public double High => Daily[0].High;
+    public double Low => Daily[0].Low;
+}
+
+/// <summary>One hour of the forecast; times are the location's local time.</summary>
+internal sealed record HourlyForecast(DateTime Time, double Temperature, int Code, bool IsDay, int PrecipitationChance)
+{
+    public (string Text, int Icon) Condition => WeatherService.Describe(Code, IsDay);
+}
+
+internal sealed record DailyForecast(DateTime Date, double High, double Low, int Code, int PrecipitationChance)
+{
+    public (string Text, int Icon) Condition => WeatherService.Describe(Code, day: true);
 }
 
 /// <summary>Open-Meteo (https://open-meteo.com): free, no API key or registration.</summary>
@@ -75,24 +92,68 @@ internal static class WeatherService
     {
         var url = "https://api.open-meteo.com/v1/forecast"
             + $"?latitude={Num(location.Latitude)}&longitude={Num(location.Longitude)}"
-            + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,is_day,weather_code,wind_speed_10m"
-            + "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto"
+            + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,is_day,weather_code,wind_speed_10m,wind_direction_10m"
+            + "&hourly=temperature_2m,weather_code,is_day,precipitation_probability"
+            + "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max"
+            + "&forecast_days=7&timezone=auto"
             + (fahrenheit ? "&temperature_unit=fahrenheit&wind_speed_unit=mph" : "");
         using var doc = JsonDocument.Parse(await Http.GetStringAsync(url, cancel));
         var current = doc.RootElement.GetProperty("current");
+        var hourly = doc.RootElement.GetProperty("hourly");
         var daily = doc.RootElement.GetProperty("daily");
+
+        // Everything is in the location's time zone (timezone=auto); keep the hours from the current one on.
+        var now = Time(current.GetProperty("time"));
+        var hourStart = now.Date.AddHours(now.Hour);
+        var hours = new List<HourlyForecast>();
+        var hourTimes = hourly.GetProperty("time");
+        for (int i = 0; i < hourTimes.GetArrayLength(); i++)
+        {
+            var time = Time(hourTimes[i]);
+            if (time < hourStart)
+                continue;
+            hours.Add(new HourlyForecast(
+                time,
+                Number(hourly.GetProperty("temperature_2m")[i]),
+                (int)Number(hourly.GetProperty("weather_code")[i]),
+                Number(hourly.GetProperty("is_day")[i]) == 1,
+                (int)Math.Round(Number(hourly.GetProperty("precipitation_probability")[i]))));
+        }
+
+        var days = new List<DailyForecast>();
+        var dayTimes = daily.GetProperty("time");
+        for (int i = 0; i < dayTimes.GetArrayLength(); i++)
+        {
+            days.Add(new DailyForecast(
+                Time(dayTimes[i]),
+                Number(daily.GetProperty("temperature_2m_max")[i]),
+                Number(daily.GetProperty("temperature_2m_min")[i]),
+                (int)Number(daily.GetProperty("weather_code")[i]),
+                (int)Math.Round(Number(daily.GetProperty("precipitation_probability_max")[i]))));
+        }
+
         return new WeatherReport(
             current.GetProperty("temperature_2m").GetDouble(),
             current.GetProperty("apparent_temperature").GetDouble(),
             (int)Math.Round(current.GetProperty("relative_humidity_2m").GetDouble()),
             current.GetProperty("wind_speed_10m").GetDouble(),
+            (int)Math.Round(Number(current.GetProperty("wind_direction_10m"))),
             fahrenheit ? "mph" : "km/h",
             current.GetProperty("weather_code").GetInt32(),
             current.GetProperty("is_day").GetInt32() == 1,
-            daily.GetProperty("temperature_2m_max")[0].GetDouble(),
-            daily.GetProperty("temperature_2m_min")[0].GetDouble(),
+            days[0].PrecipitationChance,
+            Time(daily.GetProperty("sunrise")[0]),
+            Time(daily.GetProperty("sunset")[0]),
+            hours,
+            days,
             DateTime.Now);
     }
+
+    private static DateTime Time(JsonElement value) =>
+        DateTime.Parse(value.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.None);
+
+    /// <summary>Some models leave gaps (e.g. no precipitation probability far out); treat those as 0.</summary>
+    private static double Number(JsonElement value) => value.ValueKind == JsonValueKind.Number ? value.GetDouble() : 0;
 
     /// <summary>
     /// WMO weather interpretation codes (used by Open-Meteo), mapped to a description and to the classic
