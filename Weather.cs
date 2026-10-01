@@ -17,15 +17,19 @@ internal sealed record WeatherReport(
     int Code,
     bool IsDay,
     int PrecipitationChance,
-    DateTime Sunrise,
-    DateTime Sunset,
     IReadOnlyList<HourlyForecast> Hourly,
     IReadOnlyList<DailyForecast> Daily,
+    TimeSpan UtcOffset,
     DateTime Fetched)
 {
     public (string Text, int Icon) Condition => WeatherService.Describe(Code, IsDay);
     public double High => Daily[0].High;
     public double Low => Daily[0].Low;
+    public DateTime Sunrise => Daily[0].Sunrise;
+    public DateTime Sunset => Daily[0].Sunset;
+
+    /// <summary>A UTC time in the location's local time, which is what all the forecast times are in.</summary>
+    public DateTime ToLocal(DateTime utc) => DateTime.SpecifyKind(utc + UtcOffset, DateTimeKind.Unspecified);
 }
 
 /// <summary>One hour of the forecast; times are the location's local time.</summary>
@@ -34,7 +38,7 @@ internal sealed record HourlyForecast(DateTime Time, double Temperature, int Cod
     public (string Text, int Icon) Condition => WeatherService.Describe(Code, IsDay);
 }
 
-internal sealed record DailyForecast(DateTime Date, double High, double Low, int Code, int PrecipitationChance)
+internal sealed record DailyForecast(DateTime Date, double High, double Low, int Code, int PrecipitationChance, DateTime Sunrise, DateTime Sunset)
 {
     public (string Text, int Icon) Condition => WeatherService.Describe(Code, day: true);
 }
@@ -129,7 +133,9 @@ internal static class WeatherService
                 Number(daily.GetProperty("temperature_2m_max")[i]),
                 Number(daily.GetProperty("temperature_2m_min")[i]),
                 (int)Number(daily.GetProperty("weather_code")[i]),
-                (int)Math.Round(Number(daily.GetProperty("precipitation_probability_max")[i]))));
+                (int)Math.Round(Number(daily.GetProperty("precipitation_probability_max")[i])),
+                Time(daily.GetProperty("sunrise")[i]),
+                Time(daily.GetProperty("sunset")[i])));
         }
 
         return new WeatherReport(
@@ -142,10 +148,9 @@ internal static class WeatherService
             current.GetProperty("weather_code").GetInt32(),
             current.GetProperty("is_day").GetInt32() == 1,
             days[0].PrecipitationChance,
-            Time(daily.GetProperty("sunrise")[0]),
-            Time(daily.GetProperty("sunset")[0]),
             hours,
             days,
+            TimeSpan.FromSeconds(doc.RootElement.GetProperty("utc_offset_seconds").GetInt32()),
             DateTime.Now);
     }
 

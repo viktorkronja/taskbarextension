@@ -80,8 +80,24 @@ internal sealed class HoverFlyout : Window
         Dismiss();
         // Dark mode gives the DWM border its dark colour. If acrylic isn't available, use the tooltip colours.
         Native.SetDwmAttribute(_hwnd, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, theme.Light ? 0 : 1);
-        bool acrylic = Native.EnableAcrylic(_hwnd, theme.Light ? 0xA8F3F3F3u : 0x9C1C1C1Cu);
-        _host.Background = acrylic ? Brushes.Transparent : theme.TipBackground;
+        bool acrylic = Native.EnableAcrylic(_hwnd, theme.Light ? 0x60F3F3F3u : 0x50141414u);
+        if (!acrylic)
+        {
+            _host.Background = theme.TipBackground;
+            return;
+        }
+        // A light thin tint: a faint sheen from the top-left and a brighter top edge make it read as glass.
+        _host.CornerRadius = new CornerRadius(8);
+        _host.BorderThickness = new Thickness(1);
+        _host.Background = Gradient(Color.FromArgb(theme.Light ? (byte)0x30 : (byte)0x16, 255, 255, 255), Color.FromArgb(0, 255, 255, 255));
+        _host.BorderBrush = Gradient(Color.FromArgb(theme.Light ? (byte)0x90 : (byte)0x38, 255, 255, 255), Color.FromArgb(theme.Light ? (byte)0x30 : (byte)0x0C, 255, 255, 255));
+    }
+
+    private static Brush Gradient(Color from, Color to)
+    {
+        var brush = new LinearGradientBrush(from, to, new Point(0, 0), new Point(0.6, 1));
+        brush.Freeze();
+        return brush;
     }
 
     /// <summary>Follows the hovered item. <paramref name="content"/> is null for items that have no flyout.</summary>

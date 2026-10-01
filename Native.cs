@@ -106,6 +106,7 @@ internal static class Native
 {
     public const int GWL_EXSTYLE = -20;
     public const long WS_EX_TOPMOST = 0x8;
+    public const long WS_EX_TRANSPARENT = 0x20;
     public const long WS_EX_TOOLWINDOW = 0x80;
     public const long WS_EX_NOACTIVATE = 0x08000000;
 
@@ -116,6 +117,7 @@ internal static class Native
     public const uint SWP_NOOWNERZORDER = 0x200;
     public static readonly IntPtr HWND_TOPMOST = new(-1);
 
+    public const uint GW_HWNDNEXT = 2;
     public const uint GW_HWNDPREV = 3;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
 
@@ -182,6 +184,12 @@ internal static class Native
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetTopWindow(IntPtr parent);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hwnd);
 
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -263,6 +271,16 @@ internal static class Native
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     public static int SetDwmAttribute(IntPtr hwnd, int attribute, int value) => DwmSetWindowAttribute(hwnd, attribute, ref value, sizeof(int));
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    /// <summary>Hidden by DWM though "visible" to user32 (suspended store apps, windows on other virtual desktops).</summary>
+    public static bool IsCloaked(IntPtr hwnd)
+    {
+        const int DWMWA_CLOAKED = 14;
+        return DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
+    }
 
     // Undocumented, but what the shell and taskbar tools use for acrylic that stays on when the window isn't
     // active (DWM's documented system backdrop turns flat grey then, and our flyouts are never activated).

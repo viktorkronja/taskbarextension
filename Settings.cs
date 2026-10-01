@@ -17,6 +17,23 @@ internal sealed class WeatherLocation
     public string Description => string.Join(", ", new[] { Name, Region, Country }.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct());
 }
 
+/// <summary>Where pinned icons sit on the taskbar.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<PinPlacement>))]
+internal enum PinPlacement
+{
+    BesideStart,
+    BesideTray,
+}
+
+/// <summary>Where the weather widget sits: with the pins (left of them), or on its own.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<WeatherPlacement>))]
+internal enum WeatherPlacement
+{
+    WithPins,
+    TaskbarLeft,
+    BesideTray,
+}
+
 internal sealed class AppSettings
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
@@ -25,6 +42,11 @@ internal sealed class AppSettings
     public bool WeatherEnabled { get; set; }
     public bool NetworkEnabled { get; set; }
     public WeatherLocation? WeatherLocation { get; set; }
+    public WeatherPlacement WeatherPlacement { get; set; }
+    public PinPlacement PinPlacement { get; set; }
+
+    /// <summary>Pinned icons stay invisible until the pointer is over them.</summary>
+    public bool PinsOnHover { get; set; }
 
     /// <summary>Null means "follow the region's measurement system".</summary>
     public bool? Fahrenheit { get; set; }

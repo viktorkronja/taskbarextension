@@ -3,9 +3,9 @@ using System.Windows.Automation;
 namespace TaskbarExtension;
 
 /// <summary>
-/// Follows the primary taskbar and its Start button. With StartAllBack (or the Windows 10 taskbar) the Start
-/// button is a real window, so we get precise location-change events for it. On the stock Windows 11 taskbar
-/// it's XAML, so we fall back to UI Automation (polled).
+/// Follows the primary taskbar, its Start button and the notification area. With StartAllBack (or the Windows 10
+/// taskbar) those are real windows, so we get precise location-change events for them. On the stock Windows 11
+/// taskbar they're XAML, so we fall back to UI Automation (polled).
 /// </summary>
 internal sealed class TaskbarTracker : IDisposable
 {
@@ -13,8 +13,9 @@ internal sealed class TaskbarTracker : IDisposable
     private readonly IntPtr _foregroundHook;
     private IntPtr _locationHook;
     private IntPtr _start;
-    private AutomationElement? _uiaStart;
-    private long _nextUiaSearch;
+    private IntPtr _notify;
+    private readonly UiaElement _uiaStart = new("StartButton");
+    private readonly UiaElement _uiaChevron = new("SystemTrayIcon"); // "Show hidden icons"
 
     public TaskbarTracker()
     {
@@ -28,6 +29,9 @@ internal sealed class TaskbarTracker : IDisposable
     public IntPtr Tray { get; private set; }
     public RECT TrayRect { get; private set; }
     public RECT StartRect { get; private set; }
+
+    /// <summary>The notification area, starting at the "Show hidden icons" chevron.</summary>
+    public RECT NotifyRect { get; private set; }
     public int Dpi { get; private set; } = 96;
     public bool Valid { get; private set; }
 
@@ -48,8 +52,9 @@ internal sealed class TaskbarTracker : IDisposable
 
         Tray = Native.FindWindow("Shell_TrayWnd", null);
         _start = Tray != IntPtr.Zero ? Native.FindWindowEx(Tray, IntPtr.Zero, "Start", null) : IntPtr.Zero;
-        _uiaStart = null;
-        _nextUiaSearch = 0;
+        _notify = Tray != IntPtr.Zero ? Native.FindWindowEx(Tray, IntPtr.Zero, "TrayNotifyWnd", null) : IntPtr.Zero;
+        _uiaStart.Reset();
+        _uiaChevron.Reset();
 
         if (Tray != IntPtr.Zero)
         {
@@ -64,12 +69,15 @@ internal sealed class TaskbarTracker : IDisposable
             Find();
 
         bool valid = false;
-        RECT tray = default, start = default;
+        RECT tray = default, start = default, notify = default;
         if (Tray != IntPtr.Zero && Native.IsWindowVisible(Tray) && Native.GetWindowRect(Tray, out tray))
         {
             valid = _start != IntPtr.Zero
                 ? Native.IsWindowVisible(_start) && Native.GetWindowRect(_start, out start)
-                : TryGetUiaStart(out start);
+                : _uiaStart.TryGetRect(Tray, out start);
+            bool hasNotify = _notify != IntPtr.Zero && Native.IsWindowVisible(_notify) && Native.GetWindowRect(_notify, out notify) && notify.Width > 0;
+            if (!hasNotify && !_uiaChevron.TryGetRect(Tray, out notify))
+                notify = tray with { Left = tray.Right }; // not found: treat the right end as the edge
         }
         valid &= start.Width > 0 && start.Height > 0;
 
@@ -77,55 +85,22 @@ internal sealed class TaskbarTracker : IDisposable
         if (dpi <= 0)
             dpi = 96;
 
-        if (valid == Valid && tray == TrayRect && start == StartRect && dpi == Dpi)
+        if (valid == Valid && tray == TrayRect && start == StartRect && notify == NotifyRect && dpi == Dpi)
             return;
 
         Valid = valid;
         TrayRect = tray;
         StartRect = start;
+        NotifyRect = notify;
         Dpi = dpi;
         Changed?.Invoke();
-    }
-
-    private bool TryGetUiaStart(out RECT rect)
-    {
-        rect = default;
-        if (_uiaStart == null && Environment.TickCount64 >= _nextUiaSearch)
-        {
-            _nextUiaSearch = Environment.TickCount64 + 3000;
-            try
-            {
-                _uiaStart = AutomationElement.FromHandle(Tray).FindFirst(TreeScope.Descendants,
-                    new PropertyCondition(AutomationElement.AutomationIdProperty, "StartButton"));
-            }
-            catch
-            {
-                _uiaStart = null;
-            }
-        }
-        if (_uiaStart == null)
-            return false;
-
-        try
-        {
-            var r = _uiaStart.Current.BoundingRectangle;
-            if (r.IsEmpty)
-                return false;
-            rect = new RECT { Left = (int)r.Left, Top = (int)r.Top, Right = (int)r.Right, Bottom = (int)r.Bottom };
-            return true;
-        }
-        catch
-        {
-            _uiaStart = null;
-            return false;
-        }
     }
 
     private void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (evt == Native.EVENT_SYSTEM_FOREGROUND)
             ForegroundChanged?.Invoke();
-        else if (idObject == Native.OBJID_WINDOW && hwnd != IntPtr.Zero && (hwnd == Tray || hwnd == _start))
+        else if (idObject == Native.OBJID_WINDOW && hwnd != IntPtr.Zero && (hwnd == Tray || hwnd == _start || hwnd == _notify))
             Update();
     }
 
@@ -136,5 +111,52 @@ internal sealed class TaskbarTracker : IDisposable
         if (_foregroundHook != IntPtr.Zero)
             Native.UnhookWinEvent(_foregroundHook);
         _locationHook = IntPtr.Zero;
+    }
+}
+
+/// <summary>A taskbar element found through UI Automation by its id; the search is retried every few seconds.</summary>
+internal sealed class UiaElement(string automationId)
+{
+    private AutomationElement? _element;
+    private long _nextSearch;
+
+    public void Reset()
+    {
+        _element = null;
+        _nextSearch = 0;
+    }
+
+    public bool TryGetRect(IntPtr tray, out RECT rect)
+    {
+        rect = default;
+        if (_element == null && Environment.TickCount64 >= _nextSearch)
+        {
+            _nextSearch = Environment.TickCount64 + 3000;
+            try
+            {
+                _element = AutomationElement.FromHandle(tray).FindFirst(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
+            }
+            catch
+            {
+                _element = null;
+            }
+        }
+        if (_element == null)
+            return false;
+
+        try
+        {
+            var r = _element.Current.BoundingRectangle;
+            if (r.IsEmpty)
+                return false;
+            rect = new RECT { Left = (int)r.Left, Top = (int)r.Top, Right = (int)r.Right, Bottom = (int)r.Bottom };
+            return true;
+        }
+        catch
+        {
+            _element = null;
+            return false;
+        }
     }
 }
