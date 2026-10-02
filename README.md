@@ -18,8 +18,10 @@ of the pins and behave like them (hover, press, tooltip, right-click menu). Hove
 with the current conditions, the next 24 hours and the next 6 days.
 
 **Placement** (right-click → Options): pins sit left of Start or left of the notification area's "Show hidden
-icons" button, and can stay hidden until you hover over them. The weather widget can dock with the pins, sit at
-the left end of the taskbar, or sit left of "Show hidden icons".
+icons" button. The weather widget can dock with the pins, sit at the left end of the taskbar, or sit left of
+"Show hidden icons". Pins and widgets docked at the same button can be dragged into any order. With "show only
+when hovering", the pins (and anything beyond them) stay tucked away until you point at Start or "Show hidden
+icons", slide out, and stay out while the pointer is on the button or the row.
 
 Built and tested with StartAllBack, where the Start button is a real window. On the stock Windows 11 taskbar
 it falls back to UI Automation to locate Start.

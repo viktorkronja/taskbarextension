@@ -14,6 +14,7 @@ internal sealed class TaskbarTracker : IDisposable
     private IntPtr _locationHook;
     private IntPtr _start;
     private IntPtr _notify;
+    private IntPtr _chevron;
     private readonly UiaElement _uiaStart = new("StartButton");
     private readonly UiaElement _uiaChevron = new("SystemTrayIcon"); // "Show hidden icons"
 
@@ -32,6 +33,9 @@ internal sealed class TaskbarTracker : IDisposable
 
     /// <summary>The notification area, starting at the "Show hidden icons" chevron.</summary>
     public RECT NotifyRect { get; private set; }
+
+    /// <summary>The "Show hidden icons" button itself (a taskbar-height square at the tray's edge if not found).</summary>
+    public RECT ChevronRect { get; private set; }
     public int Dpi { get; private set; } = 96;
     public bool Valid { get; private set; }
 
@@ -53,6 +57,10 @@ internal sealed class TaskbarTracker : IDisposable
         Tray = Native.FindWindow("Shell_TrayWnd", null);
         _start = Tray != IntPtr.Zero ? Native.FindWindowEx(Tray, IntPtr.Zero, "Start", null) : IntPtr.Zero;
         _notify = Tray != IntPtr.Zero ? Native.FindWindowEx(Tray, IntPtr.Zero, "TrayNotifyWnd", null) : IntPtr.Zero;
+        // StartAllBack's chevron, then the classic taskbar's.
+        _chevron = _notify == IntPtr.Zero ? IntPtr.Zero : Native.FindWindowEx(_notify, IntPtr.Zero, "SIBTrayButton", null);
+        if (_chevron == IntPtr.Zero && _notify != IntPtr.Zero)
+            _chevron = Native.FindWindowEx(_notify, IntPtr.Zero, "Button", null);
         _uiaStart.Reset();
         _uiaChevron.Reset();
 
@@ -69,7 +77,7 @@ internal sealed class TaskbarTracker : IDisposable
             Find();
 
         bool valid = false;
-        RECT tray = default, start = default, notify = default;
+        RECT tray = default, start = default, notify = default, chevron = default;
         if (Tray != IntPtr.Zero && Native.IsWindowVisible(Tray) && Native.GetWindowRect(Tray, out tray))
         {
             valid = _start != IntPtr.Zero
@@ -78,6 +86,10 @@ internal sealed class TaskbarTracker : IDisposable
             bool hasNotify = _notify != IntPtr.Zero && Native.IsWindowVisible(_notify) && Native.GetWindowRect(_notify, out notify) && notify.Width > 0;
             if (!hasNotify && !_uiaChevron.TryGetRect(Tray, out notify))
                 notify = tray with { Left = tray.Right }; // not found: treat the right end as the edge
+            if (hasNotify && !(_chevron != IntPtr.Zero && Native.IsWindowVisible(_chevron) && Native.GetWindowRect(_chevron, out chevron) && chevron.Width > 0))
+                chevron = notify with { Right = notify.Left + notify.Height };
+            else if (!hasNotify)
+                chevron = notify; // the UI Automation fallback found the chevron itself
         }
         valid &= start.Width > 0 && start.Height > 0;
 
@@ -85,13 +97,14 @@ internal sealed class TaskbarTracker : IDisposable
         if (dpi <= 0)
             dpi = 96;
 
-        if (valid == Valid && tray == TrayRect && start == StartRect && notify == NotifyRect && dpi == Dpi)
+        if (valid == Valid && tray == TrayRect && start == StartRect && notify == NotifyRect && chevron == ChevronRect && dpi == Dpi)
             return;
 
         Valid = valid;
         TrayRect = tray;
         StartRect = start;
         NotifyRect = notify;
+        ChevronRect = chevron;
         Dpi = dpi;
         Changed?.Invoke();
     }
@@ -100,7 +113,7 @@ internal sealed class TaskbarTracker : IDisposable
     {
         if (evt == Native.EVENT_SYSTEM_FOREGROUND)
             ForegroundChanged?.Invoke();
-        else if (idObject == Native.OBJID_WINDOW && hwnd != IntPtr.Zero && (hwnd == Tray || hwnd == _start || hwnd == _notify))
+        else if (idObject == Native.OBJID_WINDOW && hwnd != IntPtr.Zero && (hwnd == Tray || hwnd == _start || hwnd == _notify || hwnd == _chevron))
             Update();
     }
 

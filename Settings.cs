@@ -45,8 +45,14 @@ internal sealed class AppSettings
     public WeatherPlacement WeatherPlacement { get; set; }
     public PinPlacement PinPlacement { get; set; }
 
-    /// <summary>Pinned icons stay invisible until the pointer is over them.</summary>
+    /// <summary>Pinned icons stay tucked away until the pointer is on the button they're docked to.</summary>
     public bool PinsOnHover { get; set; }
+
+    /// <summary>
+    /// Where each widget sits among the items docked at its anchor, counted from the anchor (0 = right next to
+    /// it). Set by dragging; widgets without an entry go beyond the pins.
+    /// </summary>
+    public Dictionary<string, int> WidgetSlots { get; set; } = new();
 
     /// <summary>Null means "follow the region's measurement system".</summary>
     public bool? Fahrenheit { get; set; }
