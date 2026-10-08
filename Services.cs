@@ -5,6 +5,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -17,6 +18,10 @@ internal sealed class PinItem
 
     /// <summary>What the user originally pinned, used to detect duplicates.</summary>
     public string Source { get; set; } = "";
+
+    /// <summary>The key bar it belongs to (<see cref="PinGroup.Id"/>), or null for the main bar.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Group { get; set; }
 }
 
 internal static class PinStore
@@ -349,6 +354,23 @@ internal sealed class Theme
         // WeatherDesk's high/low arrow colours (low doubles as rain), deepened on light backgrounds.
         Warm = Brush(light ? 0xFFD2400Cu : 0xFFFF6A3Du);
         Cool = Brush(light ? 0xFF0A7FC2u : 0xFF33CCFFu);
+        Accent = Brush(LoadAccent(light));
+    }
+
+    /// <summary>
+    /// The accent colour for switches and selections, the way Windows 11 picks it: not the raw accent but a shade
+    /// from its palette, lighter on dark backgrounds and darker on light ones, so it stands out either way.
+    /// </summary>
+    private static uint LoadAccent(bool light)
+    {
+        // Eight RGBA colours: three lighter shades, the accent, three darker shades, unused.
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
+        if (key?.GetValue("AccentPalette") is byte[] { Length: >= 32 } palette)
+        {
+            int i = (light ? 4 : 1) * 4;
+            return 0xFF000000u | (uint)palette[i] << 16 | (uint)palette[i + 1] << 8 | palette[i + 2];
+        }
+        return light ? 0xFF005FB8u : 0xFF60CDFFu; // Windows' own default blue, light/dark
     }
 
     public Brush TextPrimary { get; }
@@ -356,6 +378,7 @@ internal sealed class Theme
     public Brush Divider { get; }
     public Brush Warm { get; }
     public Brush Cool { get; }
+    public Brush Accent { get; }
 
     public bool Light { get; }
     public Brush HoverFill { get; }

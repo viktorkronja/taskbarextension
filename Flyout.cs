@@ -8,6 +8,43 @@ using System.Windows.Threading;
 namespace TaskbarExtension;
 
 /// <summary>
+/// The look shared by the hover card and the options: a borderless window with acrylic behind it (the blurred
+/// desktop shows through), a light tint, a faint sheen and a brighter top edge so it reads as glass.
+/// </summary>
+internal static class Glass
+{
+    /// <summary>Call once the window has a handle: WPF clears to transparent so the acrylic shows through.</summary>
+    public static void Prepare(IntPtr hwnd)
+    {
+        HwndSource.FromHwnd(hwnd)!.CompositionTarget.BackgroundColor = Colors.Transparent;
+        Native.SetDwmAttribute(hwnd, Native.DWMWA_WINDOW_CORNER_PREFERENCE, Native.DWMWCP_ROUND);
+    }
+
+    /// <summary>Tints the acrylic for the theme and styles <paramref name="host"/>, the window's root element.</summary>
+    public static void Apply(IntPtr hwnd, Border host, Theme theme)
+    {
+        // Dark mode gives the DWM border its dark colour. If acrylic isn't available, use the tooltip colours.
+        Native.SetDwmAttribute(hwnd, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, theme.Light ? 0 : 1);
+        if (!Native.EnableAcrylic(hwnd, theme.Light ? 0x60F3F3F3u : 0x50141414u))
+        {
+            host.Background = theme.TipBackground;
+            return;
+        }
+        host.CornerRadius = new CornerRadius(8);
+        host.BorderThickness = new Thickness(1);
+        host.Background = Gradient(Color.FromArgb(theme.Light ? (byte)0x30 : (byte)0x16, 255, 255, 255), Color.FromArgb(0, 255, 255, 255));
+        host.BorderBrush = Gradient(Color.FromArgb(theme.Light ? (byte)0x90 : (byte)0x38, 255, 255, 255), Color.FromArgb(theme.Light ? (byte)0x30 : (byte)0x0C, 255, 255, 255));
+    }
+
+    private static Brush Gradient(Color from, Color to)
+    {
+        var brush = new LinearGradientBrush(from, to, new Point(0, 0), new Point(0.6, 1));
+        brush.Freeze();
+        return brush;
+    }
+}
+
+/// <summary>
 /// A widget's hover card: a borderless window with the system acrylic backdrop (the blurred desktop shows
 /// through), popping up above the widget after a short delay. It stays open while the cursor moves onto it,
 /// and clicking it does what clicking the widget does.
@@ -62,12 +99,8 @@ internal sealed class HoverFlyout : Window
         _hwnd = new WindowInteropHelper(this).EnsureHandle();
         var exStyle = (long)Native.GetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE);
         Native.SetWindowLongPtr(_hwnd, Native.GWL_EXSTYLE, (IntPtr)(exStyle | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW));
-        var source = HwndSource.FromHwnd(_hwnd)!;
-        source.AddHook(WndProc);
-
-        // WPF clears to transparent so the acrylic behind it shows through (see Apply).
-        source.CompositionTarget.BackgroundColor = Colors.Transparent;
-        Native.SetDwmAttribute(_hwnd, Native.DWMWA_WINDOW_CORNER_PREFERENCE, Native.DWMWCP_ROUND);
+        HwndSource.FromHwnd(_hwnd)!.AddHook(WndProc);
+        Glass.Prepare(_hwnd);
     }
 
     public event Action<Widget>? Clicked;
@@ -78,26 +111,7 @@ internal sealed class HoverFlyout : Window
     public void Apply(Theme theme)
     {
         Dismiss();
-        // Dark mode gives the DWM border its dark colour. If acrylic isn't available, use the tooltip colours.
-        Native.SetDwmAttribute(_hwnd, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, theme.Light ? 0 : 1);
-        bool acrylic = Native.EnableAcrylic(_hwnd, theme.Light ? 0x60F3F3F3u : 0x50141414u);
-        if (!acrylic)
-        {
-            _host.Background = theme.TipBackground;
-            return;
-        }
-        // A light thin tint: a faint sheen from the top-left and a brighter top edge make it read as glass.
-        _host.CornerRadius = new CornerRadius(8);
-        _host.BorderThickness = new Thickness(1);
-        _host.Background = Gradient(Color.FromArgb(theme.Light ? (byte)0x30 : (byte)0x16, 255, 255, 255), Color.FromArgb(0, 255, 255, 255));
-        _host.BorderBrush = Gradient(Color.FromArgb(theme.Light ? (byte)0x90 : (byte)0x38, 255, 255, 255), Color.FromArgb(theme.Light ? (byte)0x30 : (byte)0x0C, 255, 255, 255));
-    }
-
-    private static Brush Gradient(Color from, Color to)
-    {
-        var brush = new LinearGradientBrush(from, to, new Point(0, 0), new Point(0.6, 1));
-        brush.Freeze();
-        return brush;
+        Glass.Apply(_hwnd, _host, theme);
     }
 
     /// <summary>Follows the hovered item. <paramref name="content"/> is null for items that have no flyout.</summary>

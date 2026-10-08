@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -14,11 +15,11 @@ namespace TaskbarExtension;
 /// A transparent, topmost strip laid over the whole taskbar; only the items are drawn, and clicks anywhere else go
 /// through to the taskbar. Items dock in runs: leftwards from Start, leftwards from the notification area ("Show
 /// hidden icons"), or rightwards from the taskbar's left end. Pins and widgets sharing a run can be dragged into
-/// any order, and with "show on hover" the pins (and anything beyond them) slide out from their anchor button.
+/// any order. Pins can grow out of their anchor on hover or on a held key, and extra "key bars" of pins take the
+/// main bar's place while their own key is held.
 /// </summary>
 internal sealed class ExtensionWindow : Window
 {
-    private const int IconDip = 24;
     private const double FillInsetDip = 2;
     private const double WidgetGapDip = 2;
     // Pins sliding out of their anchor (each a little after the one before) and back in. The fade outlasts the
@@ -59,14 +60,23 @@ internal sealed class ExtensionWindow : Window
     private int _slotPx, _heightPx, _iconPx;
     private LocationDialog? _locationDialog;
 
-    // "Show on hover": the grow path is the pins' run from its first pin outwards. While it's tucked away its
-    // items are in _concealed; _growLeftX is its left edge when out (NaN when there's nothing to tuck away).
+    // "Grow out": the grow path is the showing bar's run from its first pin outwards. While it's tucked away its
+    // items are in _concealed (as are the pins of the other bars). When out, it spans _growStart (its anchor end)
+    // to _growFar, NaN when there's nothing to tuck away. _pinEdge is where the showing bar's pins begin.
     private readonly DispatcherTimer _revealTimer = new() { Interval = TimeSpan.FromMilliseconds(50) };
     private readonly DispatcherTimer _concealTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     private readonly HashSet<TaskbarItem> _growing = new();
     private readonly HashSet<TaskbarItem> _concealed = new();
-    private double _growLeftX = double.NaN;
+    private double _growStart = double.NaN, _growFar = double.NaN, _pinEdge;
     private bool _revealed;
+    // The key bar showing in the main bar's place (PinGroup.Id), or null for the main bar.
+    private string? _activeGroup;
+    // Plain hover grows at normal speed; the deliberate gestures (moving onto the spot, a held key) twice as fast.
+    private double _growSpeed = 1;
+    // "Moving from the anchor onto them": the pointer has been on the anchor and hasn't left the run since.
+    private bool _armed;
+    private OptionsWindow? _options;
+    private TrayIcon? _trayIcon;
     private bool _menuOpen;
     private long _holdRevealUntil;
 
@@ -109,7 +119,7 @@ internal sealed class ExtensionWindow : Window
         _canvas.DragLeave += (_, _) => SetDropTarget(null);
         _canvas.Drop += OnDrop;
         _revealTimer.Tick += (_, _) => PollReveal();
-        _concealTimer.Tick += (_, _) => SetRevealed(false);
+        _concealTimer.Tick += (_, _) => Conceal();
     }
 
     public void Start()
@@ -125,6 +135,9 @@ internal sealed class ExtensionWindow : Window
             widget.Activate();
         };
         ApplyTheme();
+        AppFont.Set(_settings.FontFamily);
+        TextElement.SetFontFamily(_canvas, AppFont.Family);
+        ResetReveal();
         foreach (var item in PinStore.Load())
             AddButton(item, _buttons.Count, animate: false);
         Save(); // refreshes pinned.txt for the Explorer menu handler
@@ -140,6 +153,8 @@ internal sealed class ExtensionWindow : Window
         };
         _tracker.Attach();
         Reposition();
+        _trayIcon = new TrayIcon(_hwnd);
+        _trayIcon.Show((uint)_tracker.Dpi);
 
         _timer.Tick += (_, _) =>
         {
@@ -169,6 +184,10 @@ internal sealed class ExtensionWindow : Window
                     if (Find(Normalize(arg)) is { } button)
                         Unpin(button);
                     break;
+                case "options":
+                    Native.GetCursorPos(out var pt);
+                    OpenOptions(pt);
+                    break;
                 case "exit":
                     Exit();
                     break;
@@ -191,8 +210,11 @@ internal sealed class ExtensionWindow : Window
     private PinButton? Find(string path) => _buttons.FirstOrDefault(b =>
         b.Item.Source.Equals(path, StringComparison.OrdinalIgnoreCase) || b.Item.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Pins <paramref name="path"/> at a visual index (0 = leftmost pin). Returns the index after it.</summary>
-    private int PinAt(string path, int index)
+    /// <summary>
+    /// Pins <paramref name="path"/> at an index in the pin list (0 = leftmost), on a key bar or (null) the main bar.
+    /// Returns the index after it.
+    /// </summary>
+    private int PinAt(string path, int index, string? group = null)
     {
         path = Normalize(path);
         if (Find(path) is { } existing)
@@ -203,14 +225,15 @@ internal sealed class ExtensionWindow : Window
         var item = PinStore.Create(path);
         if (item == null)
             return index;
+        item.Group = group;
         index = Math.Clamp(index, 0, _buttons.Count);
         AddButton(item, index, animate: _shown);
         Save();
-        if (_settings.PinsOnHover)
+        if (group != null || MainHideable)
         {
-            // Show where it landed for a moment, even if the pins are tucked away.
+            // Show where it landed for a moment, even if its bar is tucked away.
             _holdRevealUntil = Environment.TickCount64 + 1500;
-            SetRevealed(true);
+            Reveal(group, 1);
         }
         return index + 1;
     }
@@ -255,6 +278,8 @@ internal sealed class ExtensionWindow : Window
         foreach (var widget in _widgets)
             widget.Stop();
         _locationDialog?.Close();
+        _options?.Close();
+        _trayIcon?.Dispose();
         Close();
         Application.Current.Shutdown();
     }
@@ -392,7 +417,7 @@ internal sealed class ExtensionWindow : Window
             _heightPx = start.Height;
             _slot = _slotPx / scale;
             _height = _heightPx / scale;
-            _iconPx = (int)Math.Round(IconDip * scale);
+            _iconPx = (int)Math.Round(_settings.PinIconSize * scale);
             foreach (var button in _buttons)
                 button.Configure(_slot, _height, FillInsetDip, _iconPx, _scale);
             foreach (var widget in _widgets)
@@ -492,7 +517,12 @@ internal sealed class ExtensionWindow : Window
 
     // ───────────────────────────── Layout ─────────────────────────────
 
-    private Anchor PinAnchor => _settings.PinPlacement == PinPlacement.BesideTray ? Anchor.Tray : Anchor.Start;
+    private Anchor PinAnchor => _settings.PinPlacement switch
+    {
+        PinPlacement.BesideTray => Anchor.Tray,
+        PinPlacement.TaskbarLeft => Anchor.TaskbarLeft,
+        _ => Anchor.Start,
+    };
 
     private Anchor AnchorOf(TaskbarItem item) => item is WeatherWidget
         ? _settings.WeatherPlacement switch
@@ -503,9 +533,25 @@ internal sealed class ExtensionWindow : Window
         }
         : PinAnchor;
 
+    /// <summary>The key bar a pin belongs to, or null for the main bar (also when its bar was deleted).</summary>
+    private string? GroupOf(PinButton button) =>
+        button.Item.Group is { } id && _settings.PinGroups.Any(g => g.Id == id) ? id : null;
+
+    /// <summary>Button runs go leftwards from their button (-1); the left-end run goes rightwards (+1).</summary>
+    private static int Direction(Anchor anchor) => anchor == Anchor.TaskbarLeft ? 1 : -1;
+
+    /// <summary>Where a run starts and how far it may reach.</summary>
+    private (double Origin, double Limit) RunBounds(Anchor anchor) => anchor switch
+    {
+        Anchor.Tray => (_trayX, _groupRightX),
+        Anchor.TaskbarLeft => (0, _startX),
+        _ => (_startX, _startLimit),
+    };
+
     /// <summary>
-    /// The items docked at <paramref name="anchor"/>, nearest the anchor first: the pins, with each widget at the
-    /// slot it was dragged to, and widgets that were never dragged beyond the pins.
+    /// The items docked at <paramref name="anchor"/>, nearest the anchor first: the showing bar's pins, with each
+    /// widget at the slot it was dragged to. Widgets that were never dragged go beyond the pins, except the
+    /// weather when it's placed at an anchor in its own right, which goes right next to it.
     /// </summary>
     private List<TaskbarItem> Sequence(Anchor anchor)
     {
@@ -514,108 +560,129 @@ internal sealed class ExtensionWindow : Window
         var items = new List<TaskbarItem>();
         if (anchor == PinAnchor)
         {
-            for (int i = _buttons.Count - 1; i >= 0; i--)
-                items.Add(_buttons[i]);
+            var pins = _buttons.Where(b => GroupOf(b) == _activeGroup);
+            items.AddRange(Direction(anchor) < 0 ? pins.Reverse() : pins);
         }
         var widgets = _widgets.Where(w => AnchorOf(w) == anchor).ToList();
         var slots = _settings.WidgetSlots;
         foreach (var widget in widgets.Where(w => slots.ContainsKey(w.Key)).OrderBy(w => slots[w.Key]))
             items.Insert(Math.Clamp(slots[widget.Key], 0, items.Count), widget);
-        items.AddRange(widgets.Where(w => !slots.ContainsKey(w.Key)));
+        foreach (var widget in widgets.Where(w => !slots.ContainsKey(w.Key)))
+        {
+            if (widget is WeatherWidget && _settings.WeatherPlacement != WeatherPlacement.WithPins)
+                items.Insert(0, widget);
+            else
+                items.Add(widget);
+        }
         return items;
     }
 
     /// <summary>The width an item takes in its run: a slot for pins; widgets get a small gap on each side.</summary>
     private double Footprint(TaskbarItem item) => item is Widget widget ? MeasureWidget(widget) + 2 * WidgetGapDip : _slot;
 
-    private (double Right, double Limit) RunBounds(Anchor anchor) =>
-        anchor == Anchor.Tray ? (_trayX, _groupRightX) : (_startX, _startLimit);
-
     /// <summary>
-    /// Lays out every run. <paramref name="growing"/> is set when the pins slide out of (or back into) their
-    /// anchor, for the staggered grow animation.
+    /// Lays out every run. <paramref name="growing"/> is set when a bar grows out of (or back into) its anchor,
+    /// for the staggered grow animation.
     /// </summary>
     private void LayoutButtons(bool animate, bool growing = false)
     {
+        if (_activeGroup != null && _settings.PinGroups.All(g => g.Id != _activeGroup))
+            _activeGroup = null;
         _growing.Clear();
         _concealed.Clear();
-        _growLeftX = double.NaN;
+        _growStart = _growFar = double.NaN;
 
-        // The left end of the taskbar: rightwards from the edge, up to Start.
-        double x = 0;
-        foreach (var item in Sequence(Anchor.TaskbarLeft))
-        {
-            double footprint = Footprint(item);
-            Place(item, x + WidgetGapDip, 1, x + footprint <= _startX, animate);
-            x += footprint;
-        }
-        _startLimit = x;
+        // The left end first: the Start run may only reach as far as it ends.
+        _startLimit = LayoutRun(Anchor.TaskbarLeft, animate, growing);
         LayoutRun(Anchor.Start, animate, growing);
         LayoutRun(Anchor.Tray, animate, growing);
+
+        // The other bars' pins wait, invisible, where the showing bar's pins begin.
+        int dir = Direction(PinAnchor);
+        foreach (var button in _buttons.Where(b => GroupOf(b) != _activeGroup))
+        {
+            _concealed.Add(button);
+            PlaceGrowing(button, dir < 0 ? _pinEdge - _slot : _pinEdge, 0, true, animate, growing, 0);
+        }
 
         // With nothing on the strip, keep one invisible slot so there's something to right-click or drop onto.
         _emptySlot.Visibility = _buttons.Count == 0 && _widgets.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _emptySlot.Width = _slot;
         _emptySlot.Height = _height;
-        Canvas.SetLeft(_emptySlot, RunBounds(PinAnchor).Right - _slot);
+        double origin = RunBounds(PinAnchor).Origin;
+        Canvas.SetLeft(_emptySlot, dir < 0 ? origin - _slot : origin);
     }
 
     /// <summary>
-    /// Lays out a run leftwards from its anchor; whatever runs past the limit is hidden. With "show on hover",
-    /// everything from the first pin outwards is the grow path: while tucked away it waits, invisible, at the
-    /// spot it slides out from (just left of whatever stays visible), and it can't be clicked.
+    /// Lays out a run from its anchor; whatever runs past the limit is hidden. When the showing bar can hide,
+    /// everything from its first pin outwards is the grow path: while tucked away it waits, invisible, at the spot
+    /// it grows out from, and it can't be clicked. Returns where the run ends.
     /// </summary>
-    private void LayoutRun(Anchor anchor, bool animate, bool growing)
+    private double LayoutRun(Anchor anchor, bool animate, bool growing)
     {
-        var (right, limit) = RunBounds(anchor);
+        var (origin, limit) = RunBounds(anchor);
+        int dir = Direction(anchor);
         var items = Sequence(anchor);
-        int firstPin = _settings.PinsOnHover ? items.FindIndex(i => i is PinButton) : -1;
-        double x = right, edge = right;
+        bool pinsHere = anchor == PinAnchor;
+        int firstPin = pinsHere ? items.FindIndex(i => i is PinButton) : -1;
+        int growFrom = ActiveHideable ? firstPin : -1;
+        double pos = origin, edge = origin;
+        if (pinsHere)
+            _pinEdge = origin;
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
             double footprint = Footprint(item), inset = item is Widget ? WidgetGapDip : 0;
             if (i == firstPin)
-                edge = x;
-            x -= footprint;
-            bool fits = x >= limit;
-            double target = x + inset, opacity = 1, delay = 0;
-            if (firstPin >= 0 && i >= firstPin)
+                edge = _pinEdge = pos;
+            if (i == growFrom)
+                _growStart = pos;
+            double left = dir < 0 ? pos - footprint : pos;
+            pos += dir * footprint;
+            bool fits = dir < 0 ? left >= limit : left + footprint <= limit;
+            double target = left + inset, opacity = 1, delay = 0;
+            bool grows = growFrom >= 0 && i >= growFrom;
+            if (grows)
             {
                 _growing.Add(item);
                 if (fits)
-                    _growLeftX = x;
+                    _growFar = dir < 0 ? left : left + footprint;
                 if (!_revealed)
                 {
                     _concealed.Add(item);
-                    target = edge - footprint + inset;
+                    target = (dir < 0 ? edge - footprint : edge) + inset;
                     opacity = 0;
                 }
                 else if (growing)
                 {
-                    delay = (i - firstPin) * GrowStaggerMs; // nearest the anchor first, like it's unrolling
+                    delay = (i - growFrom) * GrowStaggerMs / _growSpeed; // nearest the anchor first, like it's unrolling
                 }
             }
             if (_dragging && item == _pressed)
                 continue;
-            if (growing && _growing.Contains(item))
-            {
-                item.Visibility = fits ? Visibility.Visible : Visibility.Hidden;
-                if (_revealed)
-                {
-                    AnimateTo(item, Canvas.LeftProperty, target, animate, GrowMs, delay, new BackEase { Amplitude = 0.25, EasingMode = EasingMode.EaseOut });
-                    AnimateTo(item, OpacityProperty, opacity, animate, FadeInMs, delay, new QuadraticEase { EasingMode = EasingMode.EaseIn });
-                }
-                else
-                {
-                    AnimateTo(item, Canvas.LeftProperty, target, animate, ShrinkMs, delay, new CubicEase { EasingMode = EasingMode.EaseIn });
-                    AnimateTo(item, OpacityProperty, opacity, animate, FadeOutMs, delay, new SineEase { EasingMode = EasingMode.EaseInOut });
-                }
-            }
-            else
-            {
-                Place(item, target, opacity, fits, animate);
-            }
+            PlaceGrowing(item, target, opacity, fits, animate, growing && grows, delay);
+        }
+        return pos;
+    }
+
+    /// <summary>Places an item, with the grow animation (slide out and fade in, or slide back and fade out) if asked.</summary>
+    private void PlaceGrowing(TaskbarItem item, double x, double opacity, bool visible, bool animate, bool growing, double delay)
+    {
+        if (!growing)
+        {
+            Place(item, x, opacity, visible, animate);
+            return;
+        }
+        item.Visibility = visible ? Visibility.Visible : Visibility.Hidden;
+        if (opacity > 0)
+        {
+            AnimateTo(item, Canvas.LeftProperty, x, animate, GrowMs / _growSpeed, delay, new BackEase { Amplitude = 0.25, EasingMode = EasingMode.EaseOut });
+            AnimateTo(item, OpacityProperty, opacity, animate, FadeInMs / _growSpeed, delay, new QuadraticEase { EasingMode = EasingMode.EaseIn });
+        }
+        else
+        {
+            AnimateTo(item, Canvas.LeftProperty, x, animate, ShrinkMs, delay, new CubicEase { EasingMode = EasingMode.EaseIn });
+            AnimateTo(item, OpacityProperty, opacity, animate, FadeOutMs, delay, new SineEase { EasingMode = EasingMode.EaseInOut });
         }
     }
 
@@ -667,38 +734,156 @@ internal sealed class ExtensionWindow : Window
 
     // ───────────────────────────── Show on hover ─────────────────────────────
 
+    /// <summary>Whether the main bar hides at all: it grows out on hover, on its key, or either; else it's always out.</summary>
+    private bool MainHideable => _settings.RevealOnHover || _settings.RevealOnKey;
+
+    /// <summary>Key bars only ever show while summoned; the main bar as its settings say.</summary>
+    private bool ActiveHideable => _activeGroup != null || MainHideable;
+
     /// <summary>
-    /// The anchor buttons belong to Explorer, so watch the pointer: on the anchor, the grow path slides out; it
-    /// stays out while the pointer is anywhere between the anchor and the far end of the run (or something is
-    /// in progress there), and tucks back in shortly after it leaves.
+    /// The anchor buttons belong to Explorer and keys go to other apps, so watch the pointer and the keyboard.
+    /// A key bar whose key is held (on its own) grows out in the main bar's place. The main bar grows out when the
+    /// pointer is on its anchor (or, with "only when moving from it onto them", goes from the anchor on to where
+    /// the icons appear), or while its own key is held. Whatever's out stays out while the pointer is anywhere
+    /// between the anchor and the far end of the run (or something is in progress), and goes shortly after.
     /// </summary>
     private void PollReveal()
     {
-        if (!_shown || double.IsNaN(_growLeftX))
+        if (!_shown || _dragging)
             return;
         Native.GetCursorPos(out var pt);
-        var anchor = PinAnchor == Anchor.Tray ? _tracker.ChevronRect : _tracker.StartRect;
+        int Px(double x) => _rect.Left + (int)Math.Round(x * _scale);
+        bool onStrip = pt.Y >= _rect.Top && pt.Y < _rect.Bottom;
+        bool hasPath = !double.IsNaN(_growFar);
+        bool leftward = Direction(PinAnchor) < 0;
+
+        // The anchor, the grow path (where the icons appear), and the run (the path up to and including the anchor).
+        RECT anchor;
+        int pathLo, pathHi, runLo, runHi;
+        if (leftward)
+        {
+            anchor = PinAnchor == Anchor.Tray ? _tracker.ChevronRect : _tracker.StartRect;
+            pathLo = hasPath ? Px(_growFar) : anchor.Left;
+            pathHi = hasPath ? Px(_growStart) : anchor.Left;
+            (runLo, runHi) = (pathLo, anchor.Right);
+        }
+        else
+        {
+            // At the left end there's no button: their own spot is the anchor.
+            pathLo = hasPath ? Px(_growStart) : _rect.Left;
+            pathHi = hasPath ? Px(_growFar) : Px(_slot);
+            (runLo, runHi) = (_rect.Left, pathHi);
+            anchor = new RECT { Left = runLo, Top = _rect.Top, Right = runHi, Bottom = _rect.Bottom };
+        }
         bool onAnchor = pt.X >= anchor.Left && pt.X < anchor.Right && pt.Y >= anchor.Top && pt.Y < anchor.Bottom;
-        bool onRun = _revealed && pt.Y >= _rect.Top && pt.Y < _rect.Bottom
-            && pt.X >= _rect.Left + _growLeftX * _scale && pt.X < anchor.Right;
+        bool onRun = onStrip && pt.X >= runLo && pt.X < runHi;
+        bool onPath = onStrip && pt.X >= pathLo && pt.X < pathHi;
+        var tray = _tracker.TrayRect;
+        bool onTaskbar = pt.X >= tray.Left && pt.X < tray.Right && pt.Y >= tray.Top && pt.Y < tray.Bottom;
         bool busy = _pressed != null || _menuOpen || Environment.TickCount64 < _holdRevealUntil
             || (_flyout.IsVisible && _flyout.Target is { } target && _growing.Contains(target));
 
-        if (onAnchor)
-            SetRevealed(true);
-        else if (onRun || busy)
+        bool alone = !OtherKeysDown();
+        bool Held(KeyTrigger trigger) => alone && IsDown(trigger.Key) && trigger.Scope switch
+        {
+            KeyScope.HoverAnchor => onAnchor,
+            KeyScope.HoverTaskbar => onTaskbar,
+            _ => true,
+        };
+
+        if (_settings.PinGroups.FirstOrDefault(g => Held(g.Trigger)) is { } summoned)
+        {
+            Reveal(summoned.Id, 2);
+            return;
+        }
+
+        bool grow = false, quick = true;
+        if (_activeGroup == null && MainHideable)
+        {
+            bool fromAnchor = _settings.RevealOnlyFromAnchor && leftward;
+            _armed = onAnchor || (_armed && onRun);
+            bool hover = _settings.RevealOnHover && (fromAnchor ? _armed && onPath : onAnchor);
+            bool key = _settings.RevealOnKey && Held(_settings.RevealKey);
+            grow = hover || key;
+            quick = key || fromAnchor;
+        }
+        if (grow)
+            Reveal(null, quick ? 2 : 1);
+        else if ((_revealed && onRun) || busy)
             _concealTimer.Stop();
-        else if (_revealed && !_concealTimer.IsEnabled)
+        else if (_revealed && ActiveHideable && !_concealTimer.IsEnabled)
             _concealTimer.Start();
     }
 
-    private void SetRevealed(bool revealed)
+    /// <summary>Grows a bar out: a key bar (in the main bar's place) or, with null, the main bar.</summary>
+    private void Reveal(string? group, double speed)
     {
         _concealTimer.Stop();
-        if (_revealed == revealed)
+        if (_activeGroup == group && _revealed)
             return;
-        _revealed = revealed;
+        _activeGroup = group;
+        _revealed = true;
+        _growSpeed = speed;
         LayoutButtons(animate: _shown, growing: true);
+    }
+
+    /// <summary>Tucks the showing bar away. A key bar hands back to the main bar, which comes back out if it's always shown.</summary>
+    private void Conceal()
+    {
+        _concealTimer.Stop();
+        if (!_revealed)
+            return;
+        _growSpeed = 1;
+        if (_activeGroup != null)
+        {
+            _activeGroup = null;
+            _revealed = !MainHideable;
+        }
+        else if (MainHideable)
+        {
+            _revealed = false;
+        }
+        else
+        {
+            return;
+        }
+        LayoutButtons(animate: _shown, growing: true);
+    }
+
+    /// <summary>The resting state: the main bar, out only if it's always shown.</summary>
+    private void ResetReveal()
+    {
+        _activeGroup = null;
+        _armed = false;
+        _revealed = !MainHideable;
+        _growSpeed = 1;
+    }
+
+    private static bool IsDown(ModifierKey key) => key switch
+    {
+        ModifierKey.Ctrl => Native.IsKeyDown(0x11),
+        ModifierKey.LeftCtrl => Native.IsKeyDown(0xA2),
+        ModifierKey.RightCtrl => Native.IsKeyDown(0xA3),
+        ModifierKey.Alt => Native.IsKeyDown(0x12),
+        ModifierKey.LeftAlt => Native.IsKeyDown(0xA4),
+        ModifierKey.RightAlt => Native.IsKeyDown(0xA5),
+        ModifierKey.Shift => Native.IsKeyDown(0x10),
+        ModifierKey.LeftShift => Native.IsKeyDown(0xA0),
+        ModifierKey.RightShift => Native.IsKeyDown(0xA1),
+        _ => Native.IsKeyDown(0x5B) || Native.IsKeyDown(0x5C),
+    };
+
+    /// <summary>Some key besides the modifiers (and mouse buttons) is down: the modifier is part of a shortcut.</summary>
+    private static bool OtherKeysDown()
+    {
+        for (int vk = 0x08; vk <= 0xFE; vk++)
+        {
+            if (vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or (>= 0xA0 and <= 0xA5))
+                continue;
+            if (Native.IsKeyDown(vk))
+                return true;
+        }
+        return false;
     }
 
     // ───────────────────────────── Mouse ─────────────────────────────
@@ -798,11 +983,7 @@ internal sealed class ExtensionWindow : Window
     // ───────────────────────────── Rearranging ─────────────────────────────
 
     /// <summary>Pins and widgets can be dragged into any order among the items sharing their run.</summary>
-    private bool CanDrag(TaskbarItem item)
-    {
-        var anchor = AnchorOf(item);
-        return anchor != Anchor.TaskbarLeft && Sequence(anchor).Count > 1;
-    }
+    private bool CanDrag(TaskbarItem item) => Sequence(AnchorOf(item)).Count > 1;
 
     private void BeginDrag()
     {
@@ -818,32 +999,33 @@ internal sealed class ExtensionWindow : Window
         Canvas.SetLeft(item, left);
         Panel.SetZIndex(item, 1);
         _dragOffset = _downPos.X - left;
-        if (_settings.PinsOnHover && _dragAnchor == PinAnchor)
-            SetRevealed(true);
     }
 
     private void DragTo(double x)
     {
         var item = _pressed!;
         var items = _dragSequence!;
-        var (right, limit) = RunBounds(_dragAnchor);
-        double width = item.ActualWidth, inset = item is Widget ? WidgetGapDip : 0;
-        double runLeft = Math.Max(limit, right - items.Sum(Footprint)) + inset;
-        double left = Math.Clamp(x - _dragOffset, runLeft, Math.Max(runLeft, right - width - inset));
+        var (origin, limit) = RunBounds(_dragAnchor);
+        int dir = Direction(_dragAnchor);
+        double width = item.ActualWidth, inset = item is Widget ? WidgetGapDip : 0, total = items.Sum(Footprint);
+        double far = dir < 0 ? Math.Max(limit, origin - total) : Math.Min(limit, origin + total);
+        double lo = Math.Min(origin, far) + inset, hi = Math.Max(origin, far) - width - inset;
+        double left = Math.Clamp(x - _dragOffset, lo, Math.Max(lo, hi));
         Canvas.SetLeft(item, left);
 
         // Trade places with a neighbour once the dragged item's centre passes theirs.
-        double center = left + width / 2;
+        double center = left + width / 2, pos = origin;
         var centers = new List<double>(items.Count);
         foreach (var other in items)
         {
             double footprint = Footprint(other);
-            right -= footprint;
-            centers.Add(right + footprint / 2);
+            centers.Add(pos + dir * footprint / 2);
+            pos += dir * footprint;
         }
         int index = items.IndexOf(item);
-        int swap = index + 1 < items.Count && center < centers[index + 1] ? index + 1
-            : index > 0 && center > centers[index - 1] ? index - 1
+        // Outward (away from the anchor) is leftwards for the button runs and rightwards at the left end.
+        int swap = index + 1 < items.Count && dir * (center - centers[index + 1]) > 0 ? index + 1
+            : index > 0 && dir * (center - centers[index - 1]) < 0 ? index - 1
             : -1;
         if (swap < 0)
             return;
@@ -851,14 +1033,20 @@ internal sealed class ExtensionWindow : Window
         LayoutButtons(animate: true);
     }
 
-    /// <summary>Keeps a rearranged run: the pins' order, and each widget's slot counted from the anchor.</summary>
+    /// <summary>
+    /// Keeps a rearranged run: the showing bar's pins take the same places in the pin list in their new order,
+    /// and each widget keeps its slot counted from the anchor.
+    /// </summary>
     private void SaveOrder(Anchor anchor, List<TaskbarItem> items)
     {
         if (anchor == PinAnchor)
         {
-            var pins = items.OfType<PinButton>().Reverse().ToList();
-            _buttons.Clear();
-            _buttons.AddRange(pins);
+            var moved = items.OfType<PinButton>().ToList();
+            if (Direction(anchor) < 0)
+                moved.Reverse();
+            var places = _buttons.Select((b, i) => (b, i)).Where(p => moved.Contains(p.b)).Select(p => p.i).ToList();
+            for (int k = 0; k < places.Count; k++)
+                _buttons[places[k]] = moved[k];
             Save();
         }
         for (int i = 0; i < items.Count; i++)
@@ -923,6 +1111,16 @@ internal sealed class ExtensionWindow : Window
                         menu.Add("Run as administrator", () => Launcher.Open(button.Item.Path, elevated: true));
                     menu.Add("Open file location", () => Launcher.ShowInFolder(button.Item.Path));
                     menu.Separator();
+                    if (_settings.PinGroups.Count > 0)
+                    {
+                        var bars = menu.Submenu("Move to bar");
+                        bars.Add("Main bar", () => MoveToBar(button, null), isChecked: GroupOf(button) == null);
+                        foreach (var group in _settings.PinGroups)
+                        {
+                            string id = group.Id;
+                            bars.Add(string.IsNullOrWhiteSpace(group.Name) ? "Unnamed bar" : group.Name, () => MoveToBar(button, id), isChecked: GroupOf(button) == id);
+                        }
+                    }
                     menu.Add(UnpinText, () => Unpin(button));
                     menu.Separator();
                 }
@@ -932,9 +1130,7 @@ internal sealed class ExtensionWindow : Window
                     menu.Separator();
                 }
 
-                menu.Add("Start taskbar extension with Windows", () => ShellIntegration.AutoStart = !ShellIntegration.AutoStart,
-                    isChecked: ShellIntegration.AutoStart);
-                BuildOptionsMenu(menu.Submenu("Options"));
+                menu.Add("Options…", () => OpenOptions(pt));
                 menu.Add("Exit taskbar extension", Exit);
                 chosen = menu.Show(_hwnd, pt);
             }
@@ -947,44 +1143,92 @@ internal sealed class ExtensionWindow : Window
         }
     }
 
-    private void BuildOptionsMenu(NativeMenu options)
+    /// <summary>The font or an icon size changed: redraw with them (widgets re-measure, and everything shifts to fit).</summary>
+    private void ApplyAppearance()
     {
-        options.Add("Weather widget", () => SetWidgetEnabled("weather", !_settings.WeatherEnabled), isChecked: _settings.WeatherEnabled);
-        var location = _settings.WeatherLocation;
-        options.Add(location == null ? "Set weather location…" : $"Weather location: {location.Name}…", EditWeatherLocation);
-        options.Add("Show temperature in °F", () =>
-        {
-            _settings.Fahrenheit = !_settings.UseFahrenheit;
-            _settings.Save();
-            _widgets.OfType<WeatherWidget>().FirstOrDefault()?.Reset();
-        }, isChecked: _settings.UseFahrenheit);
-        var weatherPosition = options.Submenu("Weather position");
-        AddChoice(weatherPosition, "Next to pinned icons", WeatherPlacement.WithPins, _settings.WeatherPlacement, v => _settings.WeatherPlacement = v);
-        AddChoice(weatherPosition, "Left end of the taskbar", WeatherPlacement.TaskbarLeft, _settings.WeatherPlacement, v => _settings.WeatherPlacement = v);
-        AddChoice(weatherPosition, "Left of \"Show hidden icons\"", WeatherPlacement.BesideTray, _settings.WeatherPlacement, v => _settings.WeatherPlacement = v);
-        options.Separator();
-        options.Add("Network traffic widget", () => SetWidgetEnabled("network", !_settings.NetworkEnabled), isChecked: _settings.NetworkEnabled);
-        options.Separator();
-        var pinPosition = options.Submenu("Pinned icons position");
-        AddChoice(pinPosition, "Left of Start", PinPlacement.BesideStart, _settings.PinPlacement, v => _settings.PinPlacement = v);
-        AddChoice(pinPosition, "Left of \"Show hidden icons\"", PinPlacement.BesideTray, _settings.PinPlacement, v => _settings.PinPlacement = v);
-        options.Add(_settings.PinPlacement == PinPlacement.BesideTray ? "Show pinned icons only when hovering \"Show hidden icons\"" : "Show pinned icons only when hovering Start", () =>
-        {
-            _settings.PinsOnHover = !_settings.PinsOnHover;
-            _settings.Save();
-            _revealed = false;
-            LayoutButtons(animate: true, growing: true);
-        }, isChecked: _settings.PinsOnHover);
+        AppFont.Set(_settings.FontFamily);
+        TextElement.SetFontFamily(_canvas, AppFont.Family);
+        _iconPx = (int)Math.Round(_settings.PinIconSize * _scale);
+        foreach (var button in _buttons)
+            button.Configure(_slot, _height, FillInsetDip, _iconPx, _scale);
+        _widgets.OfType<WeatherWidget>().FirstOrDefault()?.ApplyIconSize();
+        LayoutButtons(animate: true);
     }
 
-    /// <summary>One option of a pick-one submenu; choosing it saves the setting and moves things into place.</summary>
-    private void AddChoice<T>(NativeMenu menu, string text, T value, T current, Action<T> set) where T : struct, Enum =>
-        menu.Add(text, () =>
+    /// <summary>
+    /// Moves a pin to a bar (null: the main bar) at a position among that bar's other pins, left to right, from the
+    /// options. The pin list keeps one order for every bar, so it goes just before the pin it now precedes.
+    /// </summary>
+    private void MovePin(PinItem item, string? group, int index)
+    {
+        if (_buttons.FirstOrDefault(b => b.Item == item) is not { } button)
+            return;
+        _buttons.Remove(button);
+        item.Group = group;
+        var members = _buttons.Where(b => GroupOf(b) == group).ToList();
+        int at = index < members.Count ? _buttons.IndexOf(members[index])
+            : members.Count > 0 ? _buttons.IndexOf(members[^1]) + 1
+            : _buttons.Count;
+        _buttons.Insert(at, button);
+        Save();
+        LayoutButtons(animate: true, growing: true);
+    }
+
+    private void MoveToBar(PinButton button, string? group)
+    {
+        button.Item.Group = group;
+        Save();
+        LayoutButtons(animate: true, growing: true);
+    }
+
+    private void ShowTrayMenu(POINT at)
+    {
+        Action? chosen;
+        _menuOpen = true;
+        try
         {
-            set(value);
-            _settings.Save();
-            LayoutButtons(animate: true);
-        }, isChecked: EqualityComparer<T>.Default.Equals(value, current));
+            using var menu = new NativeMenu();
+            menu.Add("Options…", () => OpenOptions(at), isDefault: true);
+            menu.Add("Start with Windows", () => ShellIntegration.AutoStart = !ShellIntegration.AutoStart, isChecked: ShellIntegration.AutoStart);
+            menu.Separator();
+            menu.Add("Exit taskbar extension", Exit);
+            chosen = menu.Show(_hwnd, at);
+        }
+        finally
+        {
+            _menuOpen = false;
+        }
+        chosen?.Invoke();
+    }
+
+    private void OpenOptions(POINT origin)
+    {
+        _options?.Close();
+        var options = _options = new OptionsWindow(_settings, _theme, new OptionsActions(
+            SetWidgetEnabled,
+            EditWeatherLocation,
+            () => _widgets.OfType<WeatherWidget>().FirstOrDefault()?.Reset(),
+            () =>
+            {
+                // Placement or reveal settings changed: back to the resting state, sliding everything into place.
+                ResetReveal();
+                LayoutButtons(animate: true, growing: true);
+            },
+            () => _buttons.Select(b => (b.Item, b.DisplayName)).ToList(),
+            () =>
+            {
+                Save();
+                LayoutButtons(animate: true, growing: true);
+            },
+            ApplyAppearance,
+            MovePin), origin);
+        options.Closed += (_, _) =>
+        {
+            if (_options == options)
+                _options = null;
+        };
+        options.Open();
+    }
 
     // ───────────────────────────── Drag & drop from Explorer ─────────────────────────────
 
@@ -1054,11 +1298,15 @@ internal sealed class ExtensionWindow : Window
             return;
         }
 
-        // Insert among the pins where it was dropped: after every pin whose middle is to the left of the drop.
+        // Insert into the bar that's showing, where it was dropped: after every pin whose middle is left of the drop.
         double x = e.GetPosition(_canvas).X;
-        int index = _buttons.Count(b => b.Visibility == Visibility.Visible && !_concealed.Contains(b) && LeftOf(b) + _slot / 2 < x);
+        var shown = _buttons.Where(b => GroupOf(b) == _activeGroup).ToList();
+        int before = shown.Count(b => b.Visibility == Visibility.Visible && !_concealed.Contains(b) && LeftOf(b) + _slot / 2 < x);
+        int index = before < shown.Count ? _buttons.IndexOf(shown[before])
+            : shown.Count > 0 ? _buttons.IndexOf(shown[^1]) + 1
+            : _buttons.Count;
         foreach (var file in files)
-            index = PinAt(file, index);
+            index = PinAt(file, index, _activeGroup);
     }
 
     // ───────────────────────────── Window messages / theme ─────────────────────────────
@@ -1066,6 +1314,7 @@ internal sealed class ExtensionWindow : Window
     private void ApplyTheme()
     {
         _theme = Theme.Load();
+        _options?.Close();
         _tip.Apply(_theme);
         _flyout.Apply(_theme);
         NativeMenu.ApplyTheme(_hwnd, _theme.Light);
@@ -1095,6 +1344,23 @@ internal sealed class ExtensionWindow : Window
                 handled = true;
                 return Native.MA_NOACTIVATE;
 
+            case TrayIcon.CallbackMessage:
+                int mouse = (int)(lParam.ToInt64() & 0xFFFF);
+                if (mouse is Native.WM_LBUTTONUP or Native.WM_RBUTTONUP)
+                {
+                    Native.GetCursorPos(out var at);
+                    // Let the click finish first; the menu and the options take the foreground.
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (mouse == Native.WM_LBUTTONUP)
+                            OpenOptions(at);
+                        else
+                            ShowTrayMenu(at);
+                    });
+                }
+                handled = true;
+                break;
+
             case Native.WM_SETTINGCHANGE:
                 if (lParam != IntPtr.Zero && Marshal.PtrToStringUni(lParam) == "ImmersiveColorSet")
                     ApplyTheme();
@@ -1108,6 +1374,7 @@ internal sealed class ExtensionWindow : Window
                     _rect = default;
                     _tracker.Update();
                     Reposition();
+                    _trayIcon?.Show((uint)_tracker.Dpi);
                 }, DispatcherPriority.Background);
                 break;
 
@@ -1120,6 +1387,7 @@ internal sealed class ExtensionWindow : Window
                         _rect = default;
                         _tracker.Attach();
                         Reposition();
+                        _trayIcon?.Show((uint)_tracker.Dpi);
                     });
                 }
                 break;

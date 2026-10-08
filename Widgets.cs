@@ -11,14 +11,41 @@ using System.Windows.Threading;
 namespace TaskbarExtension;
 
 /// <summary>
+/// The font everything's written in: any installed family the user picks, Segoe UI by default. Windows that show
+/// text set it once at their root and the text inherits it, so a change applies everywhere it's set again.
+/// </summary>
+internal static class AppFont
+{
+    public const string DefaultName = "Segoe UI";
+
+    public static FontFamily Family { get; private set; } = new(DefaultName);
+
+    public static string Name => Family.Source;
+
+    /// <summary>Every installed family, by name.</summary>
+    public static IReadOnlyList<string> Installed => _installed ??= Fonts.SystemFontFamilies
+        .Select(f => f.Source)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
+        .ToList();
+
+    private static List<string>? _installed;
+
+    /// <summary>Uses <paramref name="name"/> if it's installed, else the default.</summary>
+    public static void Set(string? name)
+    {
+        var match = name == null ? null : Installed.FirstOrDefault(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+        Family = new FontFamily(match ?? DefaultName);
+    }
+}
+
+/// <summary>
 /// A taskbar widget: sized to its content, same hover/press feedback as pinned buttons.
-/// Styled after the WeatherDesk Rainmeter skin: ITC Avant Garde text with a faint 1px shadow and
-/// minimal line icons.
+/// Styled after the WeatherDesk Rainmeter skin: text with a faint 1px shadow and minimal line icons. The text
+/// takes its font from the strip (see AppFont).
 /// </summary>
 internal abstract class Widget : TaskbarItem
 {
-    /// <summary>The skin's font (bundled in Assets/Fonts). It has no arrows, which fall back to Segoe UI.</summary>
-    public static readonly FontFamily SkinFont = new(new Uri("pack://application:,,,/"), "./Assets/Fonts/#ITC Avant Garde Gothic Pro, Segoe UI");
 
     // Rainmeter's StringEffect=SHADOW with FontEffectColor=0,0,0,50: a hard 1px shadow down and to the right.
     private static readonly Effect SkinShadow = CreateShadow();
@@ -78,7 +105,6 @@ internal abstract class Widget : TaskbarItem
 
     protected static TextBlock Text(double size, double lineHeight = double.NaN) => new()
     {
-        FontFamily = SkinFont,
         FontSize = size,
         LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
         LineHeight = double.IsNaN(lineHeight) ? Math.Round(size * 1.3) : lineHeight,
@@ -96,11 +122,9 @@ internal abstract class Widget : TaskbarItem
 
 internal sealed class WeatherWidget : Widget
 {
-    private const double IconDip = 26;
-
     private readonly AppSettings _settings;
     // Filled with the theme's text colour and masked by the (white) skin icon, so it works on light taskbars too.
-    private readonly Rectangle _icon = new() { Width = IconDip, Height = IconDip, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+    private readonly Rectangle _icon = new() { VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
     private readonly TextBlock _temperature = Text(20, 24);
     private readonly TextBlock _condition = Text(11.5, 15);
     private readonly TextBlock _place = Text(11.5, 15);
@@ -176,9 +200,14 @@ internal sealed class WeatherWidget : Widget
 
     protected override void OnScaleChanged() => UpdateIcon();
 
+    /// <summary>Call after the icon size setting changes.</summary>
+    public void ApplyIconSize() => UpdateIcon();
+
     private void UpdateIcon()
     {
-        var mask = new ImageBrush(WeatherIcons.Get(_iconCode, (int)Math.Round(IconDip * Scale))) { Stretch = Stretch.Uniform };
+        double size = _settings.WeatherIconSize;
+        _icon.Width = _icon.Height = size;
+        var mask = new ImageBrush(WeatherIcons.Get(_iconCode, (int)Math.Round(size * Scale))) { Stretch = Stretch.Uniform };
         mask.Freeze();
         _icon.OpacityMask = mask;
     }

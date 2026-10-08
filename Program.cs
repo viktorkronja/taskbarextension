@@ -10,6 +10,7 @@ internal static class Program
         TaskbarExtension                 Start (registers the "Pin to taskbar extension" menu entry)
         TaskbarExtension pin <path>      Pin a file, folder or shortcut
         TaskbarExtension unpin <path>    Unpin it again
+        TaskbarExtension options         Open the options
         TaskbarExtension exit            Close the running instance
         TaskbarExtension --setup         Install for the current user (also when named *Setup*.exe)
         TaskbarExtension --uninstall     Uninstall (add --quiet for no UI)
@@ -35,8 +36,8 @@ internal static class Program
                 case "pin" or "unpin" when args.Length > 1:
                     message = string.Join("\n", args.Skip(1).Select(path => $"{args[0].ToLowerInvariant()}\t{path}"));
                     break;
-                case "exit":
-                    message = "exit";
+                case "exit" or "options":
+                    message = args[0].ToLowerInvariant();
                     break;
                 case "--unregister":
                     ShellIntegration.Unregister();
@@ -53,7 +54,11 @@ internal static class Program
         {
             // Explorer's "Pin to taskbar extension" lands here: hand the request to the running instance.
             if (message != null)
+            {
+                // Lets the running instance bring its options window to the front.
+                Native.AllowSetForegroundWindow(-1);
                 Ipc.Send(message, 10_000);
+            }
             return 0;
         }
         if (message == "exit")

@@ -37,6 +37,29 @@ internal struct MONITORINFO
     public uint dwFlags;
 }
 
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal struct NOTIFYICONDATA
+{
+    public int cbSize;
+    public IntPtr hWnd;
+    public uint uID;
+    public uint uFlags;
+    public uint uCallbackMessage;
+    public IntPtr hIcon;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+    public string szTip;
+    public uint dwState;
+    public uint dwStateMask;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+    public string szInfo;
+    public uint uVersion;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+    public string szInfoTitle;
+    public uint dwInfoFlags;
+    public Guid guidItem;
+    public IntPtr hBalloonIcon;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct ACCENT_POLICY
 {
@@ -322,4 +345,31 @@ internal static class Native
     public static extern void FlushMenuThemes();
 
     public static bool IsKeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    public const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
+    public const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4;
+    public const int WM_APP = 0x8000, WM_LBUTTONUP = 0x202, WM_RBUTTONUP = 0x205;
+    public const uint MONITOR_DEFAULTTONULL = 0;
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "Shell_NotifyIconW")]
+    public static extern bool Shell_NotifyIcon(uint message, ref NOTIFYICONDATA data);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PrivateExtractIcons(string file, int index, int cx, int cy, IntPtr[] icons, IntPtr[]? ids, uint count, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern bool DestroyIcon(IntPtr icon);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+    /// <summary>The app's own icon, drawn at the small-icon size for <paramref name="dpi"/> (the tray's).</summary>
+    public static IntPtr LoadAppIcon(uint dpi)
+    {
+        const int SM_CXSMICON = 49;
+        int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        var icons = new IntPtr[1];
+        var path = Environment.ProcessPath;
+        return path != null && PrivateExtractIcons(path, 0, size, size, icons, null, 1, 0) == 1 ? icons[0] : IntPtr.Zero;
+    }
 }

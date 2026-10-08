@@ -23,6 +23,46 @@ internal enum PinPlacement
 {
     BesideStart,
     BesideTray,
+    TaskbarLeft,
+}
+
+/// <summary>A key that, held on its own, grows a bar of pins out.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ModifierKey>))]
+internal enum ModifierKey
+{
+    Ctrl,
+    LeftCtrl,
+    RightCtrl,
+    Alt,
+    LeftAlt,
+    RightAlt,
+    Shift,
+    LeftShift,
+    RightShift,
+    Win,
+}
+
+/// <summary>Where the pointer has to be for a held key to count.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<KeyScope>))]
+internal enum KeyScope
+{
+    Anywhere,
+    HoverAnchor,
+    HoverTaskbar,
+}
+
+internal sealed class KeyTrigger
+{
+    public ModifierKey Key { get; set; } = ModifierKey.LeftCtrl;
+    public KeyScope Scope { get; set; } = KeyScope.Anywhere;
+}
+
+/// <summary>An extra bar of pins that takes the main bar's place while its key is held.</summary>
+internal sealed class PinGroup
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "";
+    public KeyTrigger Trigger { get; set; } = new();
 }
 
 /// <summary>Where the weather widget sits: with the pins (left of them), or on its own.</summary>
@@ -32,6 +72,15 @@ internal enum WeatherPlacement
     WithPins,
     TaskbarLeft,
     BesideTray,
+}
+
+/// <summary>The single "show pinned icons" setting of earlier versions; only read, to carry it over.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<PinReveal>))]
+internal enum PinReveal
+{
+    Always,
+    HoverAnchor,
+    AnchorThenArea,
 }
 
 internal sealed class AppSettings
@@ -45,8 +94,36 @@ internal sealed class AppSettings
     public WeatherPlacement WeatherPlacement { get; set; }
     public PinPlacement PinPlacement { get; set; }
 
-    /// <summary>Pinned icons stay tucked away until the pointer is on the button they're docked to.</summary>
-    public bool PinsOnHover { get; set; }
+    // The main bar of pins is always shown unless it grows out on hover, on a held key, or either.
+    public bool RevealOnHover { get; set; }
+
+    /// <summary>Hovering the anchor only arms it; the pins grow out once the pointer moves on to where they go.</summary>
+    public bool RevealOnlyFromAnchor { get; set; }
+
+    public bool RevealOnKey { get; set; }
+    public KeyTrigger RevealKey { get; set; } = new();
+
+    /// <summary>Extra bars, each shown while its own key is held.</summary>
+    public List<PinGroup> PinGroups { get; set; } = new();
+
+    // Earlier versions' settings: read into the ones above, never written back.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public PinReveal PinReveal
+    {
+        get => PinReveal.Always;
+        set
+        {
+            RevealOnHover |= value != PinReveal.Always;
+            RevealOnlyFromAnchor |= value == PinReveal.AnchorThenArea;
+        }
+    }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PinsOnHover
+    {
+        get => false;
+        set => RevealOnHover |= value;
+    }
 
     /// <summary>
     /// Where each widget sits among the items docked at its anchor, counted from the anchor (0 = right next to
@@ -56,6 +133,21 @@ internal sealed class AppSettings
 
     /// <summary>Null means "follow the region's measurement system".</summary>
     public bool? Fahrenheit { get; set; }
+
+    /// <summary>An installed font family for all the text (widgets, weather card, options); null for Segoe UI.</summary>
+    public string? FontFamily { get; set; }
+
+    public const int MinPinIconSize = 16, MaxPinIconSize = 36, MinWeatherIconSize = 18, MaxWeatherIconSize = 40;
+
+    /// <summary>Pinned icons' size, in DIPs (the taskbar's own are 24).</summary>
+    public int PinIconSize { get; set; } = 24;
+
+    /// <summary>The weather widget's condition icon, in DIPs.</summary>
+    public int WeatherIconSize { get; set; } = 26;
+
+    /// <summary>Where the options card was last left (screen pixels, top-left); null until it's been opened.</summary>
+    public int? OptionsLeft { get; set; }
+    public int? OptionsTop { get; set; }
 
     [JsonIgnore]
     public bool UseFahrenheit => Fahrenheit ?? !RegionInfo.CurrentRegion.IsMetric;

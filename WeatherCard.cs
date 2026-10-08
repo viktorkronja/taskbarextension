@@ -23,6 +23,7 @@ internal static class WeatherCard
     {
         var root = new StackPanel { Width = Width, Margin = new Thickness(20, 14, 20, 16) };
         TextOptions.SetTextFormattingMode(root, TextFormattingMode.Ideal);
+        TextElement.SetFontFamily(root, AppFont.Family);
 
         // Place and freshness.
         var top = new DockPanel { LastChildFill = true };
@@ -236,7 +237,6 @@ internal static class WeatherCard
     private static TextBlock Text(string text, double size, Brush brush, double lineHeight = double.NaN) => new()
     {
         Text = text,
-        FontFamily = Widget.SkinFont,
         FontSize = size,
         Foreground = brush,
         LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
@@ -269,7 +269,7 @@ internal sealed class HourlyChart : FrameworkElement
     private readonly List<(DateTime Time, bool Rise)> _sun;
     private readonly bool _fahrenheit;
     private readonly Theme _theme;
-    private readonly Typeface _font = new(Widget.SkinFont, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+    private Typeface _font = new(AppFont.DefaultName);
 
     public HourlyChart(List<HourlyForecast> hours, List<(DateTime Time, bool Rise)> sun, bool fahrenheit, Theme theme)
     {
@@ -289,6 +289,7 @@ internal sealed class HourlyChart : FrameworkElement
             return;
         double width = ActualWidth, column = width / n;
         double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        _font = new Typeface(TextElement.GetFontFamily(this), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
 
         // Don't let a flat day look dramatic: the curve spans at least 6 degrees' worth of height.
         double min = _hours.Min(h => h.Temperature), max = _hours.Max(h => h.Temperature);
