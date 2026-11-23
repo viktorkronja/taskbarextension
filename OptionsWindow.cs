@@ -274,6 +274,64 @@ internal sealed class OptionsWindow : Window
         Hint(page, _settings.RevealOnHover || _settings.RevealOnKey
             ? "Either one grows them out. A key counts when it's held on its own."
             : "With both off, they're always shown.");
+
+        Hint(page, "Each monitor's taskbar can show them somewhere else, or not at all: see Monitors on the General tab.");
+    }
+
+    private static string PlaceName(PinPlacement placement) => placement switch
+    {
+        PinPlacement.BesideTray => "Left of \"Show hidden icons\"",
+        PinPlacement.TaskbarLeft => "Left side of the taskbar",
+        _ => "Left of Start",
+    };
+
+    private static string PlaceName(WeatherPlacement placement) => placement switch
+    {
+        WeatherPlacement.TaskbarLeft => "Left end of the taskbar",
+        WeatherPlacement.BesideTray => "Left of \"Show hidden icons\"",
+        _ => "Next to pinned icons",
+    };
+
+    /// <summary>What each monitor's taskbar shows, and where if not where the Pinned icons and Widgets tabs say.</summary>
+    private void MonitorsSection(Panel page)
+    {
+        foreach (var monitor in Native.Monitors().OrderBy(m => !m.Primary).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            var config = _settings.MonitorConfig(monitor.Name, monitor.Primary);
+            void Edit(Action<MonitorSettings> apply) => Change(() => apply(_settings.EditMonitor(monitor.Name, monitor.Primary)));
+
+            Caption(page, $"Monitor {monitor.Number}{(monitor.Primary ? " (main)" : "")}  ·  {monitor.Bounds.Width} × {monitor.Bounds.Height}");
+            ToggleRow(page, "Show pinned icons", config.Pins, on => Edit(m => m.Pins = on));
+            ToggleRow(page, "Show widgets", config.Widgets, on => Edit(m => m.Widgets = on));
+
+            var row = new WrapPanel { Margin = new Thickness(8, 2, 0, 2) };
+            var icons = InlineLabel("Icons");
+            var iconsAt = Dropdown(config.PinPlacement is { } pins ? PlaceName(pins) : "As usual", menu =>
+            {
+                menu.Add($"As usual ({PlaceName(_settings.PinPlacement)})", () => Edit(m => m.PinPlacement = null), isChecked: config.PinPlacement == null);
+                foreach (var placement in Enum.GetValues<PinPlacement>())
+                    menu.Add(PlaceName(placement), () => Edit(m => m.PinPlacement = placement), isChecked: config.PinPlacement == placement);
+            });
+            iconsAt.Margin = new Thickness(0, 2, 14, 2);
+            icons.Opacity = iconsAt.Opacity = config.Pins ? 1 : 0.45;
+            iconsAt.IsEnabled = config.Pins;
+            var weather = InlineLabel("Weather");
+            var weatherAt = Dropdown(config.WeatherPlacement is { } spot ? PlaceName(spot) : "As usual", menu =>
+            {
+                menu.Add($"As usual ({PlaceName(_settings.WeatherPlacement)})", () => Edit(m => m.WeatherPlacement = null), isChecked: config.WeatherPlacement == null);
+                foreach (var placement in Enum.GetValues<WeatherPlacement>())
+                    menu.Add(PlaceName(placement), () => Edit(m => m.WeatherPlacement = placement), isChecked: config.WeatherPlacement == placement);
+            });
+            weatherAt.Margin = new Thickness(0, 2, 0, 2);
+            weather.Opacity = weatherAt.Opacity = config.Widgets ? 1 : 0.45;
+            weatherAt.IsEnabled = config.Widgets;
+            row.Children.Add(icons);
+            row.Children.Add(iconsAt);
+            row.Children.Add(weather);
+            row.Children.Add(weatherAt);
+            page.Children.Add(row);
+        }
+        Hint(page, "\"As usual\" follows the position chosen on the Pinned icons and Widgets tabs.");
     }
 
     private void KeyBarsPage(Panel page)
@@ -714,6 +772,7 @@ internal sealed class OptionsWindow : Window
         });
         Hint(page, "Pin apps by dragging them onto the taskbar extension, or right-click any file and choose " +
             "\"Pin to taskbar extension\". Drag pinned icons and widgets to rearrange them.");
+        MonitorsSection(page);
     }
 
     // ───────────────────────────── Key choice ─────────────────────────────

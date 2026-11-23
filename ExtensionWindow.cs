@@ -40,14 +40,20 @@ internal sealed class ExtensionWindow : Window
     private readonly Border _emptySlot = new() { Background = TaskbarItem.HitBrush };
     private readonly List<PinButton> _buttons = new();
     private readonly List<Widget> _widgets = new();
-    private readonly AppSettings _settings = AppSettings.Load();
-    private readonly TaskbarTracker _tracker = new();
+    private readonly AppSettings _settings;
+    private readonly TaskbarTracker _tracker;
+    // One strip per taskbar. The primary taskbar's owns the pins file, the tray icon, the options and the other
+    // monitors' strips (_secondaries); those point back at it (_primary) and mirror its pins and settings.
+    private readonly ExtensionWindow? _primary;
+    private readonly List<ExtensionWindow> _secondaries = new();
     private readonly HoverTip _tip = new();
     private readonly HoverFlyout _flyout = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly uint _taskbarCreatedMessage = Native.RegisterWindowMessage("TaskbarCreated");
 
     private IntPtr _hwnd;
+    // The monitor the taskbar is on (its device name): what this strip's own settings are kept under.
+    private string _monitor = "";
     private Theme _theme = Theme.Load();
     private RECT _rect;
     private bool _shown;
@@ -91,7 +97,15 @@ internal sealed class ExtensionWindow : Window
     private Anchor _dragAnchor;
 
     public ExtensionWindow()
+        : this(null, AppSettings.Load(), IntPtr.Zero)
     {
+    }
+
+    private ExtensionWindow(ExtensionWindow? primary, AppSettings settings, IntPtr tray)
+    {
+        _primary = primary;
+        _settings = settings;
+        _tracker = new TaskbarTracker(tray);
         Title = "Taskbar Extension";
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
@@ -138,9 +152,10 @@ internal sealed class ExtensionWindow : Window
         AppFont.Set(_settings.FontFamily);
         TextElement.SetFontFamily(_canvas, AppFont.Family);
         ResetReveal();
-        foreach (var item in PinStore.Load())
+        foreach (var item in IsPrimary ? PinStore.Load() : Primary._buttons.Select(b => b.Item).ToList())
             AddButton(item, _buttons.Count, animate: false);
-        Save(); // refreshes pinned.txt for the Explorer menu handler
+        if (IsPrimary)
+            Save(); // refreshes pinned.txt for the Explorer menu handler
         UpdateWidgets();
 
         _tracker.Changed += Reposition;
@@ -153,17 +168,96 @@ internal sealed class ExtensionWindow : Window
         };
         _tracker.Attach();
         Reposition();
-        _trayIcon = new TrayIcon(_hwnd);
-        _trayIcon.Show((uint)_tracker.Dpi);
+        if (IsPrimary)
+        {
+            _trayIcon = new TrayIcon(_hwnd);
+            _trayIcon.Show((uint)_tracker.Dpi);
+        }
 
         _timer.Tick += (_, _) =>
         {
             _tracker.Update();
             Reposition();
             EnsureOnTop();
+            if (IsPrimary)
+                SyncSecondaries();
         };
         _timer.Start();
         _revealTimer.Start();
+        if (IsPrimary)
+            SyncSecondaries();
+    }
+
+    // ───────────────────────────── Other monitors ─────────────────────────────
+
+    private bool IsPrimary => _primary == null;
+
+    private ExtensionWindow Primary => _primary ?? this;
+
+    /// <summary>Every strip: the primary taskbar's first.</summary>
+    private List<ExtensionWindow> AllBars => [Primary, .. Primary._secondaries];
+
+    /// <summary>What this strip's monitor is set to show, and where.</summary>
+    private MonitorSettings Config => _settings.MonitorConfig(_monitor, IsPrimary);
+
+    private bool ShowsWidgets => Config.Widgets;
+
+    private bool ShowsPins => Config.Pins;
+
+    /// <summary>Gives each secondary taskbar a strip (if its monitor shows anything), and closes those whose taskbar is gone.</summary>
+    private void SyncSecondaries()
+    {
+        var trays = new List<IntPtr>();
+        for (var h = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_SecondaryTrayWnd", null); h != IntPtr.Zero;
+             h = Native.FindWindowEx(IntPtr.Zero, h, "Shell_SecondaryTrayWnd", null))
+        {
+            if (_settings.MonitorConfig(Native.MonitorName(h), primary: false).Shown)
+                trays.Add(h);
+        }
+        foreach (var bar in _secondaries.Where(b => !trays.Contains(b._tracker.Tray)).ToList())
+        {
+            _secondaries.Remove(bar);
+            bar.Shutdown();
+        }
+        foreach (var tray in trays.Where(t => _secondaries.All(b => b._tracker.Tray != t)))
+        {
+            var bar = new ExtensionWindow(this, _settings, tray);
+            _secondaries.Add(bar);
+            bar.Start();
+        }
+    }
+
+    /// <summary>Another strip changed the pins (added, removed, reordered or moved between bars): follow suit.</summary>
+    private void SyncPins(List<PinItem> items)
+    {
+        if (_pressed != null)
+        {
+            _dragSequence = null; // the drag's run is out of date; drop it without saving
+            EndPress();
+        }
+        foreach (var button in _buttons.Where(b => !items.Contains(b.Item)).ToList())
+        {
+            if (_hover == button)
+                SetHover(null);
+            if (_dropTarget == button)
+                SetDropTarget(null);
+            if (_shown)
+                button.AnimateOut(() => _canvas.Children.Remove(button));
+            else
+                _canvas.Children.Remove(button);
+        }
+        var existing = _buttons.ToDictionary(b => b.Item);
+        var added = new List<PinButton>();
+        _buttons.Clear();
+        foreach (var item in items)
+        {
+            if (!existing.TryGetValue(item, out var button))
+                added.Add(button = CreateButton(item));
+            _buttons.Add(button);
+        }
+        LayoutButtons(animate: _shown, growing: true);
+        if (_shown)
+            added.ForEach(b => b.AnimateIn());
     }
 
     // ───────────────────────────── Commands ─────────────────────────────
@@ -240,16 +334,23 @@ internal sealed class ExtensionWindow : Window
 
     private void AddButton(PinItem item, int index, bool animate)
     {
+        var button = CreateButton(item);
+        _buttons.Insert(index, button);
+        LayoutButtons(animate);
+        if (animate)
+            button.AnimateIn();
+    }
+
+    /// <summary>A button for a pin, on the strip but not yet in the pin list.</summary>
+    private PinButton CreateButton(PinItem item)
+    {
         var button = new PinButton(item);
         button.SetTheme(_theme);
         if (_iconPx > 0)
             button.Configure(_slot, _height, FillInsetDip, _iconPx, _scale);
-        _buttons.Insert(index, button);
         _canvas.Children.Add(button);
         Canvas.SetTop(button, 0);
-        LayoutButtons(animate);
-        if (animate)
-            button.AnimateIn();
+        return button;
     }
 
     private void Unpin(PinButton button)
@@ -266,9 +367,34 @@ internal sealed class ExtensionWindow : Window
         Save();
     }
 
-    private void Save() => PinStore.Save(_buttons.Select(b => b.Item));
+    /// <summary>Writes the pin list, and has the other strips pick up the change.</summary>
+    private void Save()
+    {
+        var items = _buttons.Select(b => b.Item).ToList();
+        PinStore.Save(items);
+        foreach (var bar in AllBars.Where(b => b != this))
+            bar.SyncPins(items);
+    }
 
     private void Exit()
+    {
+        if (!IsPrimary)
+        {
+            Primary.Exit();
+            return;
+        }
+        foreach (var bar in _secondaries)
+            bar.Shutdown();
+        _secondaries.Clear();
+        _locationDialog?.Close();
+        _options?.Close();
+        _trayIcon?.Dispose();
+        Shutdown();
+        Application.Current.Shutdown();
+    }
+
+    /// <summary>Closes this strip (on exit, or when its monitor's taskbar goes away).</summary>
+    private void Shutdown()
     {
         _timer.Stop();
         _revealTimer.Stop();
@@ -277,11 +403,8 @@ internal sealed class ExtensionWindow : Window
         CancelHoverTips();
         foreach (var widget in _widgets)
             widget.Stop();
-        _locationDialog?.Close();
-        _options?.Close();
-        _trayIcon?.Dispose();
+        _flyout.Close();
         Close();
-        Application.Current.Shutdown();
     }
 
     // ───────────────────────────── Widgets ─────────────────────────────
@@ -289,14 +412,25 @@ internal sealed class ExtensionWindow : Window
     /// <summary>Creates/removes widgets to match the settings. Default order beyond the pins: weather, then network.</summary>
     private void UpdateWidgets()
     {
-        SyncWidget<WeatherWidget>(_settings.WeatherEnabled, () =>
+        SyncWidgets();
+        LayoutButtons(animate: true);
+    }
+
+    private void SyncWidgets()
+    {
+        SyncWidget<WeatherWidget>(ShowsWidgets && _settings.WeatherEnabled, () =>
         {
             var weather = new WeatherWidget(_settings);
             weather.LocationRequested += EditWeatherLocation;
             return weather;
         }, 0);
-        SyncWidget<NetworkWidget>(_settings.NetworkEnabled, () => new NetworkWidget(), 1);
-        LayoutButtons(animate: true);
+        SyncWidget<NetworkWidget>(ShowsWidgets && _settings.NetworkEnabled, () => new NetworkWidget(), 1);
+    }
+
+    private void ResetWeather()
+    {
+        foreach (var bar in AllBars)
+            bar._widgets.OfType<WeatherWidget>().FirstOrDefault()?.Reset();
     }
 
     private void SyncWidget<T>(bool enabled, Func<T> create, int order) where T : Widget
@@ -334,6 +468,11 @@ internal sealed class ExtensionWindow : Window
 
     private void SetWidgetEnabled(string key, bool enabled)
     {
+        if (!IsPrimary)
+        {
+            Primary.SetWidgetEnabled(key, enabled);
+            return;
+        }
         if (key == "weather")
         {
             if (enabled && _settings.WeatherLocation == null)
@@ -349,11 +488,17 @@ internal sealed class ExtensionWindow : Window
             _settings.NetworkEnabled = enabled;
         }
         _settings.Save();
-        UpdateWidgets();
+        foreach (var bar in AllBars)
+            bar.UpdateWidgets();
     }
 
     private void EditWeatherLocation()
     {
+        if (!IsPrimary)
+        {
+            Primary.EditWeatherLocation();
+            return;
+        }
         if (_locationDialog != null)
         {
             _locationDialog.Activate();
@@ -368,8 +513,9 @@ internal sealed class ExtensionWindow : Window
             _settings.WeatherLocation = location;
             _settings.WeatherEnabled = true;
             _settings.Save();
-            UpdateWidgets();
-            _widgets.OfType<WeatherWidget>().FirstOrDefault()?.Reset();
+            foreach (var bar in AllBars)
+                bar.UpdateWidgets();
+            ResetWeather();
         };
         dialog.Show();
         dialog.Activate();
@@ -389,10 +535,20 @@ internal sealed class ExtensionWindow : Window
         if (_hwnd == IntPtr.Zero)
             return;
 
+        // Which monitor's settings apply (known once the taskbar is found; it can also be moved to another).
+        var monitor = Native.MonitorName(_tracker.Tray);
+        if (monitor != _monitor)
+        {
+            _monitor = monitor;
+            SyncWidgets();
+            LayoutButtons(animate: false);
+        }
+
         var tray = _tracker.TrayRect;
         var start = _tracker.StartRect;
         var notify = _tracker.NotifyRect;
         bool show = _tracker.Valid
+            && Config.Shown
             && tray.Width > tray.Height // horizontal taskbar only
             && !IsFullscreenAppActive()
             && !IsTaskbarCovered();
@@ -511,13 +667,29 @@ internal sealed class ExtensionWindow : Window
         if (Native.SHQueryUserNotificationState(out int state) != 0 || state is not (2 or 3 or 4))
             return false;
         var foreground = Native.GetForegroundWindow();
-        return foreground == IntPtr.Zero
-            || Native.MonitorFromWindow(foreground, Native.MONITOR_DEFAULTTONEAREST) == Native.MonitorFromWindow(_tracker.Tray, Native.MONITOR_DEFAULTTONEAREST);
+        if (foreground == IntPtr.Zero)
+            return true;
+        var monitor = Native.MonitorFromWindow(foreground, Native.MONITOR_DEFAULTTONEAREST);
+        if (monitor != Native.MonitorFromWindow(_tracker.Tray, Native.MONITOR_DEFAULTTONEAREST))
+            return false;
+        // The state stays "busy" while a full-screen app keeps a monitor, whichever window has the focus: a
+        // borderless game on the main monitor with an ordinary window in front on this one. Only a foreground
+        // window that fills this monitor itself hides this taskbar.
+        var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        return state == 4
+            || !Native.GetMonitorInfo(monitor, ref info)
+            || !Native.GetWindowRect(foreground, out var r)
+            || (r.Left <= info.rcMonitor.Left && r.Top <= info.rcMonitor.Top && r.Right >= info.rcMonitor.Right && r.Bottom >= info.rcMonitor.Bottom);
     }
 
     // ───────────────────────────── Layout ─────────────────────────────
 
-    private Anchor PinAnchor => _settings.PinPlacement switch
+    // This monitor's own positions, or the general ones.
+    private PinPlacement PinPlace => Config.PinPlacement ?? _settings.PinPlacement;
+
+    private WeatherPlacement WeatherPlace => Config.WeatherPlacement ?? _settings.WeatherPlacement;
+
+    private Anchor PinAnchor => PinPlace switch
     {
         PinPlacement.BesideTray => Anchor.Tray,
         PinPlacement.TaskbarLeft => Anchor.TaskbarLeft,
@@ -525,7 +697,7 @@ internal sealed class ExtensionWindow : Window
     };
 
     private Anchor AnchorOf(TaskbarItem item) => item is WeatherWidget
-        ? _settings.WeatherPlacement switch
+        ? WeatherPlace switch
         {
             WeatherPlacement.TaskbarLeft => Anchor.TaskbarLeft,
             WeatherPlacement.BesideTray => Anchor.Tray,
@@ -558,7 +730,7 @@ internal sealed class ExtensionWindow : Window
         if (_dragSequence != null && anchor == _dragAnchor)
             return _dragSequence;
         var items = new List<TaskbarItem>();
-        if (anchor == PinAnchor)
+        if (anchor == PinAnchor && ShowsPins)
         {
             var pins = _buttons.Where(b => GroupOf(b) == _activeGroup);
             items.AddRange(Direction(anchor) < 0 ? pins.Reverse() : pins);
@@ -569,7 +741,7 @@ internal sealed class ExtensionWindow : Window
             items.Insert(Math.Clamp(slots[widget.Key], 0, items.Count), widget);
         foreach (var widget in widgets.Where(w => !slots.ContainsKey(w.Key)))
         {
-            if (widget is WeatherWidget && _settings.WeatherPlacement != WeatherPlacement.WithPins)
+            if (widget is WeatherWidget && WeatherPlace != WeatherPlacement.WithPins)
                 items.Insert(0, widget);
             else
                 items.Add(widget);
@@ -597,9 +769,9 @@ internal sealed class ExtensionWindow : Window
         LayoutRun(Anchor.Start, animate, growing);
         LayoutRun(Anchor.Tray, animate, growing);
 
-        // The other bars' pins wait, invisible, where the showing bar's pins begin.
+        // The other bars' pins (every pin, on a monitor set to show none) wait, invisible, where the showing bar's pins begin.
         int dir = Direction(PinAnchor);
-        foreach (var button in _buttons.Where(b => GroupOf(b) != _activeGroup))
+        foreach (var button in _buttons.Where(b => !ShowsPins || GroupOf(b) != _activeGroup))
         {
             _concealed.Add(button);
             PlaceGrowing(button, dir < 0 ? _pinEdge - _slot : _pinEdge, 0, true, animate, growing, 0);
@@ -1047,7 +1219,6 @@ internal sealed class ExtensionWindow : Window
             var places = _buttons.Select((b, i) => (b, i)).Where(p => moved.Contains(p.b)).Select(p => p.i).ToList();
             for (int k = 0; k < places.Count; k++)
                 _buttons[places[k]] = moved[k];
-            Save();
         }
         for (int i = 0; i < items.Count; i++)
         {
@@ -1055,6 +1226,7 @@ internal sealed class ExtensionWindow : Window
                 _settings.WidgetSlots[widget.Key] = i;
         }
         _settings.Save();
+        Save(); // also lays out the other strips, for the widgets' new places
     }
 
     private void EndPress()
@@ -1203,16 +1375,27 @@ internal sealed class ExtensionWindow : Window
 
     private void OpenOptions(POINT origin)
     {
+        if (!IsPrimary)
+        {
+            Primary.OpenOptions(origin);
+            return;
+        }
         _options?.Close();
         var options = _options = new OptionsWindow(_settings, _theme, new OptionsActions(
             SetWidgetEnabled,
             EditWeatherLocation,
-            () => _widgets.OfType<WeatherWidget>().FirstOrDefault()?.Reset(),
+            ResetWeather,
             () =>
             {
-                // Placement or reveal settings changed: back to the resting state, sliding everything into place.
-                ResetReveal();
-                LayoutButtons(animate: true, growing: true);
+                // Placement, reveal or monitor settings changed: back to the resting state, sliding everything into place.
+                SyncSecondaries();
+                foreach (var bar in AllBars)
+                {
+                    bar.ResetReveal();
+                    bar.SyncWidgets();
+                    bar.LayoutButtons(animate: true, growing: true);
+                    bar.Reposition(); // the main taskbar's strip stays around, hidden, when its monitor shows nothing
+                }
             },
             () => _buttons.Select(b => (b.Item, b.DisplayName)).ToList(),
             () =>
@@ -1220,7 +1403,7 @@ internal sealed class ExtensionWindow : Window
                 Save();
                 LayoutButtons(animate: true, growing: true);
             },
-            ApplyAppearance,
+            () => AllBars.ForEach(b => b.ApplyAppearance()),
             MovePin), origin);
         options.Closed += (_, _) =>
         {
@@ -1388,6 +1571,8 @@ internal sealed class ExtensionWindow : Window
                         _tracker.Attach();
                         Reposition();
                         _trayIcon?.Show((uint)_tracker.Dpi);
+                        if (IsPrimary)
+                            SyncSecondaries();
                     });
                 }
                 break;

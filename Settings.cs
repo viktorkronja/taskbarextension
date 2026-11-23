@@ -74,6 +74,30 @@ internal enum WeatherPlacement
     BesideTray,
 }
 
+/// <summary>What one monitor's taskbar shows, and where; a null position follows the general setting.</summary>
+internal sealed class MonitorSettings
+{
+    public bool Pins { get; set; } = true;
+    public bool Widgets { get; set; } = true;
+    public PinPlacement? PinPlacement { get; set; }
+    public WeatherPlacement? WeatherPlacement { get; set; }
+
+    [JsonIgnore]
+    public bool Shown => Pins || Widgets;
+}
+
+/// <summary>
+/// What the taskbars on the other monitors show: the single setting from before each monitor got its own
+/// (<see cref="AppSettings.Monitors"/>). Still what a monitor without settings of its own starts from.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<OtherTaskbars>))]
+internal enum OtherTaskbars
+{
+    PinsAndWidgets,
+    Pins,
+    Off,
+}
+
 /// <summary>The single "show pinned icons" setting of earlier versions; only read, to carry it over.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<PinReveal>))]
 internal enum PinReveal
@@ -93,6 +117,20 @@ internal sealed class AppSettings
     public WeatherLocation? WeatherLocation { get; set; }
     public WeatherPlacement WeatherPlacement { get; set; }
     public PinPlacement PinPlacement { get; set; }
+
+    /// <summary>What monitors without settings of their own show (the main one always starts with everything).</summary>
+    public OtherTaskbars OtherTaskbars { get; set; }
+
+    /// <summary>Each monitor's own settings, by device name (\\.\DISPLAY2); added once they're changed in the options.</summary>
+    public Dictionary<string, MonitorSettings> Monitors { get; set; } = new();
+
+    /// <summary>A monitor's settings, to read: its own, or what it starts from.</summary>
+    public MonitorSettings MonitorConfig(string monitor, bool primary) => Monitors.TryGetValue(monitor, out var own)
+        ? own
+        : new MonitorSettings { Pins = primary || OtherTaskbars != OtherTaskbars.Off, Widgets = primary || OtherTaskbars == OtherTaskbars.PinsAndWidgets };
+
+    /// <summary>A monitor's settings, to change: kept from here on.</summary>
+    public MonitorSettings EditMonitor(string monitor, bool primary) => Monitors[monitor] = MonitorConfig(monitor, primary);
 
     // The main bar of pins is always shown unless it grows out on hover, on a held key, or either.
     public bool RevealOnHover { get; set; }

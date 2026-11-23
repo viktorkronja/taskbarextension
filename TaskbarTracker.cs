@@ -3,7 +3,7 @@ using System.Windows.Automation;
 namespace TaskbarExtension;
 
 /// <summary>
-/// Follows the primary taskbar, its Start button and the notification area. With StartAllBack (or the Windows 10
+/// Follows a taskbar (the primary one, or a secondary monitor's), its Start button and the notification area. With StartAllBack (or the Windows 10
 /// taskbar) those are real windows, so we get precise location-change events for them. On the stock Windows 11
 /// taskbar they're XAML, so we fall back to UI Automation (polled).
 /// </summary>
@@ -18,8 +18,12 @@ internal sealed class TaskbarTracker : IDisposable
     private readonly UiaElement _uiaStart = new("StartButton");
     private readonly UiaElement _uiaChevron = new("SystemTrayIcon"); // "Show hidden icons"
 
-    public TaskbarTracker()
+    // A secondary monitor's taskbar (Shell_SecondaryTrayWnd) to follow; zero follows the primary one.
+    private readonly IntPtr _fixedTray;
+
+    public TaskbarTracker(IntPtr tray = default)
     {
+        _fixedTray = tray;
         _proc = OnWinEvent;
         _foregroundHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _proc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
     }
@@ -54,7 +58,9 @@ internal sealed class TaskbarTracker : IDisposable
             _locationHook = IntPtr.Zero;
         }
 
-        Tray = Native.FindWindow("Shell_TrayWnd", null);
+        Tray = _fixedTray != IntPtr.Zero ? _fixedTray : Native.FindWindow("Shell_TrayWnd", null);
+        if (!Native.IsWindow(Tray))
+            Tray = IntPtr.Zero;
         _start = Tray != IntPtr.Zero ? Native.FindWindowEx(Tray, IntPtr.Zero, "Start", null) : IntPtr.Zero;
         _notify = Tray != IntPtr.Zero ? Native.FindWindowEx(Tray, IntPtr.Zero, "TrayNotifyWnd", null) : IntPtr.Zero;
         // StartAllBack's chevron, then the classic taskbar's.
@@ -73,7 +79,8 @@ internal sealed class TaskbarTracker : IDisposable
 
     public void Update()
     {
-        if (!Native.IsWindow(Tray) || (_start != IntPtr.Zero && !Native.IsWindow(_start)))
+        // A secondary taskbar that's gone stays gone (its strip is closed); the primary one is looked up again.
+        if (Native.IsWindow(Tray) ? _start != IntPtr.Zero && !Native.IsWindow(_start) : _fixedTray == IntPtr.Zero || Tray != IntPtr.Zero)
             Find();
 
         bool valid = false;

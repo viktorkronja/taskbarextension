@@ -29,6 +29,12 @@ over the taskbar), or either. **Key bars** are extra rows of pins with their own
 out in place of the main one. Under Options → Key bars each bar shows its icons in order: drag them to reorder, or
 onto another bar to move them (or right-click a pin → Move to bar). Each bar keeps its own order.
 
+With several monitors, each monitor's taskbar gets the same pins and widgets. Under Options → General → Monitors,
+choose per monitor (the main one included) whether it shows the pinned icons and the widgets, and give it its own
+position for the icons and the weather if it shouldn't follow the general one. Each one grows out when you
+hover its own taskbar, hides behind full-screen apps on its own monitor, and can be rearranged or pinned to like
+the main one.
+
 Under **Appearance**, pick any installed font for the widgets, weather card and options (Segoe UI by default), and
 the size of the pinned icons and the weather icon.
 
@@ -76,5 +82,5 @@ TaskbarExtension --unregister
 
 ## Limitations
 
-- Primary monitor and horizontal taskbars only.
+- Horizontal taskbars only.
 - With an auto-hiding taskbar, hovering over the extension doesn't keep the taskbar open.

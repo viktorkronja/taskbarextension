@@ -92,7 +92,22 @@ internal static class WeatherService
         return results.Take(8).ToList();
     }
 
-    public static async Task<WeatherReport> GetCurrentAsync(WeatherLocation location, bool fahrenheit, CancellationToken cancel = default)
+    private static (string Key, Task<WeatherReport> Fetch, long Started)? _shared;
+
+    /// <summary>
+    /// Each monitor's weather widget refreshes on its own; one request serves those asking for the same place and
+    /// units within half a minute. (Called on the UI thread only.)
+    /// </summary>
+    public static Task<WeatherReport> GetCurrentAsync(WeatherLocation location, bool fahrenheit, CancellationToken cancel = default)
+    {
+        var key = $"{Num(location.Latitude)},{Num(location.Longitude)},{fahrenheit}";
+        long now = Environment.TickCount64;
+        if (_shared is not { } shared || shared.Key != key || now - shared.Started > 30_000 || shared.Fetch.IsFaulted || shared.Fetch.IsCanceled)
+            _shared = shared = (key, FetchCurrentAsync(location, fahrenheit, CancellationToken.None), now);
+        return shared.Fetch.WaitAsync(cancel);
+    }
+
+    private static async Task<WeatherReport> FetchCurrentAsync(WeatherLocation location, bool fahrenheit, CancellationToken cancel)
     {
         var url = "https://api.open-meteo.com/v1/forecast"
             + $"?latitude={Num(location.Latitude)}&longitude={Num(location.Longitude)}"

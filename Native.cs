@@ -247,6 +247,57 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
+    private static extern bool GetMonitorInfoEx(IntPtr monitor, ref MONITORINFOEX info);
+
+    private delegate bool MonitorEnumProc(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+
+    /// <summary>A monitor: its device name (\\.\DISPLAY2, what its settings are kept under), bounds, and whether it's the main one.</summary>
+    public readonly record struct Monitor(string Name, RECT Bounds, bool Primary)
+    {
+        /// <summary>The number Windows shows for it, taken from the device name.</summary>
+        public string Number => new string(Name.Reverse().TakeWhile(char.IsDigit).Reverse().ToArray());
+    }
+
+    private static Monitor? DescribeMonitor(IntPtr monitor)
+    {
+        const uint MONITORINFOF_PRIMARY = 1;
+        var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+        return monitor != IntPtr.Zero && GetMonitorInfoEx(monitor, ref info)
+            ? new Monitor(info.szDevice, info.rcMonitor, (info.dwFlags & MONITORINFOF_PRIMARY) != 0)
+            : null;
+    }
+
+    /// <summary>The device name of the monitor a window is on; empty if there's no such window.</summary>
+    public static string MonitorName(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && IsWindow(hwnd) ? DescribeMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))?.Name ?? "" : "";
+
+    public static List<Monitor> Monitors()
+    {
+        var monitors = new List<Monitor>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, _, _) =>
+        {
+            if (DescribeMonitor(monitor) is { } described)
+                monitors.Add(described);
+            return true;
+        }, IntPtr.Zero);
+        return monitors;
+    }
+
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
